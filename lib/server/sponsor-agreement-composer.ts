@@ -15,6 +15,7 @@ import {sponsorMail} from './sponsor-mail';
 import {getObject,putObject,deleteObject} from './storage';
 import {CmsError} from './errors';
 import {env} from './env';
+import {prepareSponsorSigningLink,sponsorSigningMailInstruction,sponsorSigningMailLink} from './sponsor-signing-links';
 
 const id=z.string().min(1).max(191).regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/);
 const targetSchema=z.object({proposalId:id.optional(),agreementId:id.optional(),deliveryId:id.optional()}).strict().refine(value=>!!(value.proposalId||value.agreementId||value.deliveryId),'Kies een sponsordocument.');
@@ -102,7 +103,7 @@ export async function requestSponsorAgreementDelivery(request:Request,value:unkn
  });}catch(error){await Promise.all(uploaded.map(async key=>{try{const [registered]=await sqlClient()`select id from cms_sponsor_files where storage_key=${key}`;if(!registered)await deleteObject(key);}catch{/* Preserve bytes when commit outcome is uncertain. */}}));throw error;}
 }
 async function authorizeDelivery(tx:any,row:any){
- try{requireWrite(await actorPrincipal(row.requested_by,tx),'sponsors','update');await currentAgreement(tx,row);return true;}catch(error){
+ try{requireWrite(await actorPrincipal(row.requested_by,tx),'sponsors','update');await currentAgreement(tx,row);if(row.signer_user_id&&await knownSigner(tx,row.sponsor_id,row.recipient)!==row.signer_user_id)throw new CmsError('forbidden','De rechten van de ontvanger zijn gewijzigd.',403);return true;}catch(error){
   if(error instanceof CmsError&&([401,403,404].includes(error.status)||error.code==='agreement-mail-status')){await tx`update cms_sponsor_agreement_deliveries set status='cancelled',last_error='De verzendaanvraag is niet meer bevoegd of de ondertekening is al begonnen.' where id=${row.id}`;await tx`update cms_domain_revision set version=version+1 where id=true`;return false;}throw error;
  }
 }
@@ -113,6 +114,7 @@ export async function deliverSponsorAgreementDelivery(deliveryId:string){
    await workspaceLocks(tx);const [row]=await tx`select * from cms_sponsor_agreement_deliveries where id=${deliveryId}`;if(!row||['accepted','cancelled'].includes(row.status))return;
    if(!await authorizeDelivery(tx,row))return;if(retryWindowExpired(row))throw retryWindowError();
    await tx`update cms_sponsor_agreement_deliveries set first_attempt_at=coalesce(first_attempt_at,now()) where id=${deliveryId}`;
+   await prepareSponsorSigningLink(tx,{agreementId:row.agreement_id,sponsorId:row.sponsor_id,documentHash:row.document_hash,documentVersion:row.document_version,recipient:row.recipient,userId:row.signer_user_id,sourceKind:'agreement-delivery',deliveryId:row.id,createdBy:row.requested_by});
   });
   await sql.begin(async tx=>{
    await workspaceLocks(tx);const [row]=await tx`select * from cms_sponsor_agreement_deliveries where id=${deliveryId}`;if(!row||['accepted','cancelled'].includes(row.status))return;
@@ -120,9 +122,10 @@ export async function deliverSponsorAgreementDelivery(deliveryId:string){
    const [file]=await tx`select * from cms_sponsor_files where id=${row.file_id} and sponsor_id=${row.sponsor_id} and agreement_id=${row.agreement_id} and kind='agreement-delivery' and document_hash=${row.document_hash}`;
    if(!file)throw new CmsError('agreement-document','De vaste overeenkomst-PDF ontbreekt.',409);
    const bytes=await getObject(file.storage_key);if(bytes.length!==Number(file.bytes)||binaryHash(bytes)!==file.file_hash)throw new CmsError('document-integrity','De overeenkomst-PDF kon niet worden gecontroleerd.',409);
-   const linked=row.signer_user_id&&await knownSigner(tx,row.sponsor_id,row.recipient)===row.signer_user_id;
-   const text=row.message.trim()?row.message:'Hierbij ontvang je de sponsorovereenkomst van Duindorp SV als PDF-bijlage.';
-   const receipts=await sponsorMail(row.recipient,row.subject,text,'sponsor-agreement-delivery-'+deliveryId,linked?{label:'Persoonlijk bekijken en ondertekenen',href:env().APP_BASE_URL.replace(/\/$/,'')+'/sponsorportaal'}:undefined,[{filename:'Duindorp-SV-Sponsorovereenkomst-'+row.agreement_number.replace(/[^a-zA-Z0-9._-]/g,'-')+'.pdf',content:Buffer.from(bytes).toString('base64')}]);
+   const [signingLink]=await tx`select * from cms_sponsor_signing_links where source_kind='agreement-delivery' and delivery_id=${deliveryId}`;
+   if(!signingLink||signingLink.revoked_at||signingLink.consumed_at||new Date(signingLink.expires_at).getTime()<=Date.now())throw new CmsError('signing-link-invalid','Maak een nieuwe verzending voor een geldige ondertekenlink.',409);
+   const text=(row.message.trim()?row.message:'Hierbij ontvang je de sponsorovereenkomst van Duindorp SV als PDF-bijlage.')+'\n\n'+sponsorSigningMailInstruction(signingLink);
+   const receipts=await sponsorMail(row.recipient,row.subject,text,'sponsor-agreement-delivery-'+deliveryId,sponsorSigningMailLink(signingLink),[{filename:'Duindorp-SV-Sponsorovereenkomst-'+row.agreement_number.replace(/[^a-zA-Z0-9._-]/g,'-')+'.pdf',content:Buffer.from(bytes).toString('base64')}]);
    await tx`update cms_sponsor_agreement_deliveries set status='accepted',accepted_at=now(),provider_id=${receipts[0]}::uuid,last_error='' where id=${deliveryId}`;
    await tx`update cms_domain_revision set version=version+1 where id=true`;
    await tx`insert into cms_audit(id,actor_id,action,record_id,request_id,metadata) values (${randomUUID()},null,'sponsor-agreement-delivery-accepted',null,${deliveryId},${tx.json({deliveryId,agreementId:row.agreement_id,providerIds:receipts})})`;
