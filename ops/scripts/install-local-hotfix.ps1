@@ -2,11 +2,20 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [string] $PackageDirectory = $PSScriptRoot
+    [string] $PackageDirectory = ''
 )
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+
+# Resolve the script path in the body instead of a parameter default expression.
+if ([string]::IsNullOrWhiteSpace($PackageDirectory)) {
+    $scriptFile = $MyInvocation.MyCommand.Path
+    if ([string]::IsNullOrWhiteSpace($scriptFile)) {
+        throw 'Geef de uitgepakte pakketmap op met -PackageDirectory.'
+    }
+    $PackageDirectory = [System.IO.Path]::GetDirectoryName($scriptFile)
+}
 
 # checksums.json is supplied with the reviewed package. It checks transfer
 # integrity; package provenance must be checked through the original handoff.
