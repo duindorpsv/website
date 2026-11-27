@@ -23,9 +23,13 @@ STATE = Path('/var/lib/duindorp/production')
 EXPECTED_BASE = 'sha256:2f4e993cf766d66cb645756d057c817ab2f08e5ecf3ffcaeaee03811d5da179a'
 REGISTRY = 'ghcr.io/duindorpsv/website'
 LOCAL_IMAGE_TAG = 'duindorp-sponsor-signing:20261127'
+FOLLOWUP_IMAGE_TAG = 'duindorp-invoice-links:20261127'
+EXPECTED_SIGNING_IMAGE = 'sha256:ce16a592c03b36804f02c7e172a4d43d0fa27ddbfdd9ae038935e63ff215e5fa'
+EXPECTED_SIGNING_CONFIG = 'sha256:b80ab137b1c97d58068779f81606e75679b6f76f064204a8b55decb832ac0b97'
 IMAGE_ID = re.compile(r'sha256:[0-9a-f]{64}')
 MANIFEST_FIELDS = {'schemaVersion', 'sourceSha', 'treeSha', 'imageConfigId', 'imageArchiveSha256',
                    'expectedBaseDigest', 'configVersion', 'createdAt', 'purpose'}
+FOLLOWUP_FIELDS = {'expectedPreviousImageId', 'expectedPreviousConfigId'}
 
 
 class HotfixError(RuntimeError):
@@ -56,8 +60,14 @@ def utc_now():
 
 
 def validate_manifest(value):
-    require(isinstance(value, dict) and set(value) == MANIFEST_FIELDS, 'invalid-manifest-fields')
-    require(value['schemaVersion'] == 1 and value['configVersion'] == 5, 'unsupported-manifest')
+    require(isinstance(value, dict), 'invalid-manifest-fields')
+    version = value.get('schemaVersion')
+    require(type(version) is int and version in (1, 2) and value.get('configVersion') == 5, 'unsupported-manifest')
+    require(set(value) == MANIFEST_FIELDS | (FOLLOWUP_FIELDS if version == 2 else set()), 'invalid-manifest-fields')
+    if version == 2:
+        require(value['expectedPreviousImageId'] == EXPECTED_SIGNING_IMAGE
+                and value['expectedPreviousConfigId'] == EXPECTED_SIGNING_CONFIG,
+                'unexpected-followup-baseline')
     for name in ('sourceSha', 'treeSha'):
         require(isinstance(value[name], str) and re.fullmatch(r'[0-9a-f]{40}', value[name]), 'invalid-source-binding')
     require(isinstance(value['imageConfigId'], str) and IMAGE_ID.fullmatch(value['imageConfigId']), 'invalid-image-config-id')
@@ -72,6 +82,10 @@ def validate_manifest(value):
     except (TypeError, ValueError, AttributeError):
         raise HotfixError('invalid-created-at') from None
     return value
+
+
+def image_tag(manifest):
+    return FOLLOWUP_IMAGE_TAG if manifest['schemaVersion'] == 2 else LOCAL_IMAGE_TAG
 
 
 def safe_path(path, owner, directory=False, private=False):
@@ -145,7 +159,7 @@ def archive_config(archive, manifest):
             and set(binding[0]) == {'Config', 'RepoTags', 'Layers'}, 'invalid-image-archive-binding')
     binding = binding[0]
     require(isinstance(binding['Config'], str) and binding['Config'] in config_names and binding['Config'] in files
-            and binding['RepoTags'] == [LOCAL_IMAGE_TAG]
+            and binding['RepoTags'] == [image_tag(manifest)]
             and isinstance(binding['Layers'], list) and len(binding['Layers']) > 0
             and all(isinstance(name, str) and name in files for name in binding['Layers']),
             'unexpected-image-archive-binding')
@@ -232,7 +246,48 @@ class Hotfix:
                 'registered-deployment-changed')
 
     def save(self, value):
-        self.configuration.atomic_private(self.record, json.dumps(value, indent=2) + '\n')
+        contents = json.dumps(value, indent=2) + '\n'
+        self.archive_record(contents)
+        self.configuration.atomic_private(self.record, contents)
+
+    def archive_record(self, contents):
+        require(isinstance(contents, str) and len(contents.encode()) <= 1_048_576, 'invalid-history-record')
+        history = self.state / 'hotfix-history'
+        history.mkdir(mode=0o700, exist_ok=True)
+        safe_path(history, self.app.pw_uid, directory=True, private=True)
+        digest = hashlib.sha256(contents.encode()).hexdigest()
+        path = history / (digest + '.json')
+        try:
+            descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o400)
+        except FileExistsError:
+            require(self.configuration.read_private(path) == contents, 'history-record-modified')
+        else:
+            with os.fdopen(descriptor, 'w') as output:
+                output.write(contents)
+                output.flush()
+                os.fsync(output.fileno())
+        return digest
+
+    def followup_base(self, manifest, raw, latest, containers):
+        previous_raw = self.configuration.read_private(self.record)
+        previous = json.loads(previous_raw)
+        require(previous.get('schemaVersion') == 1 and previous.get('status') == 'active', 'previous-hotfix-not-active')
+        validate_manifest(previous.get('manifest'))
+        require(previous['manifest']['schemaVersion'] == 1
+                and previous.get('loadedImageId') == manifest['expectedPreviousImageId']
+                and previous['manifest']['imageConfigId'] == manifest['expectedPreviousConfigId'],
+                'previous-hotfix-binding-mismatch')
+        require(previous['previous']['currentRaw'] == raw and previous['previous']['latestRunIdRaw'] == latest,
+                'registered-deployment-changed')
+        for service, item in containers.items():
+            require(item['imageId'] == manifest['expectedPreviousImageId']
+                    and item['imageRef'] == manifest['expectedPreviousImageId']
+                    and item['release'] == manifest['expectedPreviousImageId'] and item['running'],
+                    'running-followup-baseline-changed')
+            prior = previous['containers'][service]
+            require(prior['imageId'] == item['imageId'] and prior['release'] == item['release'],
+                    'previous-hotfix-binding-mismatch')
+        return previous_raw
 
     def ready(self, port, image, timeout=120):
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -252,6 +307,16 @@ class Hotfix:
         before = record['previous']
         loaded = record.get('loadedImageId')
         require(isinstance(loaded, str) and IMAGE_ID.fullmatch(loaded), 'invalid-recorded-image-id')
+        previous_raw = None
+        if record['schemaVersion'] == 2:
+            previous_raw = before['hotfixRaw']
+            digest = before['hotfixRecordSha256']
+            require(isinstance(previous_raw, str) and isinstance(digest, str)
+                    and re.fullmatch(r'[0-9a-f]{64}', digest)
+                    and hashlib.sha256(previous_raw.encode()).hexdigest() == digest,
+                    'invalid-previous-hotfix-history')
+            stored = self.state / 'hotfix-history' / (digest + '.json')
+            require(self.configuration.read_private(stored) == previous_raw, 'history-record-modified')
         self.check_registered(before['currentRaw'], before['latestRunIdRaw'])
         snapshots = self.snapshots(environment, allow_missing=True)
         for service in ('web', 'worker'):
@@ -266,22 +331,32 @@ class Hotfix:
         self.ready(installed['webPort'], old['release'])
         self.check_registered(before['currentRaw'], before['latestRunIdRaw'])
         record.update(status='rolled-back', rolledBackAt=utc_now())
-        self.save(record)
+        if record['schemaVersion'] == 2:
+            # Keep the failed/rolled-back attempt, then restore the exact prior
+            # active record. The old signing installer remains independently usable.
+            self.archive_record(json.dumps(record, indent=2) + '\n')
+            self.configuration.atomic_private(self.record, previous_raw)
+        else:
+            self.save(record)
 
     def apply(self, manifest, archive):
         validate_manifest(manifest)
-        require(not self.record.exists() and not self.record.is_symlink(), 'hotfix-already-recorded')
+        followup = manifest['schemaVersion'] == 2
+        if not followup:
+            require(not self.record.exists() and not self.record.is_symlink(), 'hotfix-already-recorded')
         current, raw, latest, installed, environment = self.context()
         before = self.snapshots(environment)
-        for item in before.values():
-            require(item['imageRef'] == REGISTRY + '@' + EXPECTED_BASE
-                    and item['release'] == EXPECTED_BASE and item['running'], 'running-baseline-changed')
+        previous_raw = self.followup_base(manifest, raw, latest, before) if followup else None
+        if not followup:
+            for item in before.values():
+                require(item['imageRef'] == REGISTRY + '@' + EXPECTED_BASE
+                        and item['release'] == EXPECTED_BASE and item['running'], 'running-baseline-changed')
         require(before['web']['imageId'] == before['worker']['imageId'], 'inconsistent-previous-images')
         require(sha256_file(archive) == manifest['imageArchiveSha256'], 'archive-checksum-mismatch')
         expected_config = archive_config(archive, manifest)
         self.docker(['load', '--input', str(archive)], environment, timeout=900)
         template = '{"id":{{json .Id}},"os":{{json .Os}},"architecture":{{json .Architecture}},"config":{{json .Config}},"rootfs":{{json .RootFS}}}'
-        image = json.loads(self.docker(['image', 'inspect', '--format', template, LOCAL_IMAGE_TAG], environment))
+        image = json.loads(self.docker(['image', 'inspect', '--format', template, image_tag(manifest)], environment))
         require(isinstance(image['id'], str) and IMAGE_ID.fullmatch(image['id'])
                 and image['os'] == 'linux' and image['architecture'] == 'amd64'
                 and isinstance(image['config'], dict) and isinstance(image['rootfs'], dict),
@@ -293,10 +368,13 @@ class Hotfix:
         loaded_id = image['id']
         # Existing backup.sh uses this local image; fail rather than fetching it during the backup.
         self.docker(['image', 'inspect', 'postgres:17-bookworm'], environment)
-        record = dict(schemaVersion=1, status='preparing', preparedAt=utc_now(), manifest=manifest, loadedImageId=loaded_id,
+        record = dict(schemaVersion=manifest['schemaVersion'], status='preparing', preparedAt=utc_now(), manifest=manifest, loadedImageId=loaded_id,
                       previous=dict(current=current, currentRaw=raw, latestRunIdRaw=latest, containers=before))
         # A failed backup must not restart or replace the running applications.
         self.command([str(self.config / 'backup.sh')], environment, timeout=1800)
+        if followup:
+            require(self.configuration.read_private(self.record) == previous_raw, 'previous-hotfix-changed')
+            record['previous'].update(hotfixRaw=previous_raw, hotfixRecordSha256=self.archive_record(previous_raw))
         record.update(status='backup-complete', backupCompletedAt=utc_now())
         self.save(record)
         try:
@@ -321,9 +399,10 @@ class Hotfix:
             raise HotfixError('hotfix-failed-previous-images-restored') from None
         print('Lokale hotfix actief; GitHub-releaseadministratie is behouden.')
 
-    def rollback(self):
+    def rollback(self, followup=False):
         record = json.loads(self.configuration.read_private(self.record))
-        require(record.get('schemaVersion') == 1 and record.get('status') != 'rolled-back', 'no-active-hotfix')
+        require(record.get('schemaVersion') == (2 if followup else 1)
+                and record.get('status') != 'rolled-back', 'no-active-followup' if followup else 'no-active-hotfix')
         validate_manifest(record['manifest'])
         _, raw, latest, installed, environment = self.context()
         require(raw == record['previous']['currentRaw'] and latest == record['previous']['latestRunIdRaw'],
@@ -342,7 +421,8 @@ def load_installed_helpers():
 
 def main(arguments):
     require(os.geteuid() == 0, 'operator-root-required')
-    require(arguments == ['rollback'] or len(arguments) == 2 and arguments[0] == 'apply', 'usage-apply-package-or-rollback')
+    require(arguments in (['rollback'], ['rollback-followup'])
+            or len(arguments) == 2 and arguments[0] == 'apply', 'usage-apply-package-or-rollback')
     app = pwd.getpwnam(APP_USER)
     require(app.pw_uid > 0 and app.pw_dir == '/home/' + APP_USER, 'invalid-application-account')
     safe_path(STATE, app.pw_uid, directory=True, private=True)
@@ -375,7 +455,7 @@ def main(arguments):
                 if package:
                     operation.apply(*package)
                 else:
-                    operation.rollback()
+                    operation.rollback(followup=arguments == ['rollback-followup'])
                 sys.stdout.flush()
                 os._exit(0)
             except Exception as error:

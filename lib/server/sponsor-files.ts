@@ -10,6 +10,7 @@ import {getObject,putObject,deleteObject} from './storage';
 import {buildSponsorAgreementPdf} from '../cms/sponsor-pdf';
 import {actorPrincipal,verifyOrigin} from './permissions';
 import type {Principal} from './permissions';
+import {invoicePaymentUrl} from './invoice-mail';
 const binaryHash=(bytes:Uint8Array)=>requireHash(bytes);
 import {createHash} from 'node:crypto';
 function requireHash(bytes:Uint8Array){return createHash('sha256').update(bytes).digest('hex');}
@@ -100,7 +101,8 @@ export async function sponsorInvoiceDownload(request:Request,id:string){
  if(!record)throw new CmsError('missing','Factuur niet gevonden.',404);await fileAccess(sqlClient(),actor.p,record.sponsor_id,'invoice');
  const store=await agreementContext(actor.p,record.data.agreementId),invoice=store.state.sponsorship!.invoices.find(i=>i.id===id),agreement=store.state.sponsorship!.agreements.find(a=>a.id===record.data.agreementId);
  if(!invoice||!agreement)throw new CmsError('missing','Factuur niet beschikbaar.',404);
- const {buildSponsorInvoicePdf}=await import('../cms/sponsor-pdf'),bytes=await buildSponsorInvoicePdf(invoice,agreement,{assets:await pdfAssets()});
+ const paymentUrl=await invoicePaymentUrl(sqlClient(),{sourceKind:'sponsors',sourceId:id},invoice);
+ const {buildSponsorInvoicePdf}=await import('../cms/sponsor-pdf'),bytes=await buildSponsorInvoicePdf(invoice,agreement,{assets:await pdfAssets(),paymentUrl});
  const current=await workspaceActor(request.headers);if(current.p.id!==actor.p.id)throw new CmsError('forbidden','Je toegang is gewijzigd.',403);await fileAccess(sqlClient(),current.p,record.sponsor_id,'invoice');
  return new Response(bytes as BodyInit,{headers:{'Content-Type':'application/pdf','Content-Disposition':'attachment; filename="Duindorp-SV-Factuur.pdf"','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}});
 }

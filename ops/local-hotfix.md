@@ -84,4 +84,6 @@ sudo python3 -I /opt/duindorp-hotfix/20261127-signing/deploy-local-hotfix.py rol
 
 Herstel weigert zodra de geregistreerde deployment of een aanwezig werkelijk image inmiddels door een andere deployment is vervangen. Ontbrekende containers door een onderbroken hotfix kunnen wel uit de bekende vorige image worden hersteld. Er worden geen down-migraties, imageverwijderingen, volumeverwijderingen of algemene Docker-opruimingen uitgevoerd. Een bestaande `hotfix-current.json` blokkeert herhaald installeren; bewaar deze registratie voor audit en beoordeel een volgende ingreep afzonderlijk.
 
+De afzonderlijk gecontroleerde factuurhotfix gebruikt [de opvolgprocedure](local-invoice-hotfix.md). Die bewaart de actieve tekenlinkregistratie en images als directe terugvalversie; zij verwijdert de bestaande registratie niet.
+
 **De eerstvolgende reguliere GitHub-deployment moet de hotfixbron én de nieuwe migratie bevatten.** Een latere reguliere deployment kan de handmatige image vervangen; de hotfix heeft de bestaande GitHub-releaseadministratie bewust niet vervalst. Neem deze registratie mee in die overdracht en controleer daarna opnieuw het werkelijk draaiende image en de tekenflow.

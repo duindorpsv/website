@@ -2,10 +2,11 @@ import type {CmsState} from './types';
 import type {SponsorAgreement,SponsorProposalSnapshot,SponsorTotals} from './sponsorship-types';
 import {calculateSponsorProposalTotals,getSponsorLinePricing,canAccessSponsor,readSponsorship,sponsorDocumentHash,sponsorSnapshotBytes,calculateSponsorTotals} from './sponsorship';
 import type {jsPDF} from 'jspdf';
+import {validatedInvoicePaymentUrl} from './invoice-payment-link';
 
 /** The same renderer is used by the portal, backoffice and the downloadable example. */
 export type SponsorPdfAssets={logoPng:Uint8Array;bodyFont:Uint8Array;boldFont:Uint8Array;headingFont:Uint8Array;brushFont:Uint8Array};
-export type SponsorPdfOptions={assets?:SponsorPdfAssets};
+export type SponsorPdfOptions={assets?:SponsorPdfAssets;paymentUrl?:string};
 /** Price presentation uses the captured agreement only; discounts retain their own labels. */
 export function sponsorPdfPricingRows(snapshot:SponsorProposalSnapshot):{label:string;amountCents:number}[]{
  const totals=snapshot.contract?.totals||calculateSponsorProposalTotals(snapshot),gross=snapshot.lines.reduce((sum,line)=>sum+line.quantity*line.unitPriceCents,0),setup=snapshot.lines.reduce((sum,line)=>sum+(line.setupCostCents||0),0),itemDiscount=snapshot.lines.reduce((sum,line)=>sum+(line.lineDiscountCents||0),0);
@@ -219,6 +220,7 @@ export async function downloadSponsorAgreementPdf(state:CmsState,actorId:string,
 
 export async function buildSponsorInvoicePdf(invoice:import('./sponsorship-types').SponsorInvoice,agreement:SponsorAgreement,options:SponsorPdfOptions={}){
  sponsorSnapshotBytes(agreement);assert(invoice.agreementId===agreement.id,'De factuur hoort niet bij deze overeenkomst.');
+ const paymentUrl=invoice.status==='open'?validatedInvoicePaymentUrl(options.paymentUrl):undefined;
  const assets=options.assets||await browserAssets(),{jsPDF}=await import('jspdf'),doc=new jsPDF({unit:'mm',format:'a4',compress:true,putOnlyUsedFonts:true});
  for(const [name,style,file,bytes] of [['ClubBody','normal','invoice-body.ttf',assets.bodyFont],['ClubBody','bold','invoice-bold.ttf',assets.boldFont],['ClubHeading','normal','permanent-marker.ttf',assets.brushFont]] as const){doc.addFileToVFS(file,base64(bytes));doc.addFont(file,name,style);}
  const total=invoice.totals||calculateSponsorTotals(invoice.lines,invoice.discountCents,invoice.packageDiscountCents||0,invoice.packageSurchargeCents||0);assert(total.totalCents===invoice.totalCents,'De vastgelegde factuurbedragen kloppen niet.');
@@ -229,7 +231,9 @@ export async function buildSponsorInvoicePdf(invoice:import('./sponsorship-types
  add(`Overeenkomst ${agreement.number} · versie ${agreement.version}`,9);y+=3;
  for(const line of invoice.lines){const price=getSponsorLinePricing(line);add(`${line.quantity} × ${line.name} — ${currency(price.grossCents)} excl. btw (${taxLabel(line.taxRate)})`,10,true);if(line.addition)add(line.addition,9);if(line.description)add(line.description,9);if(line.periodLabel||line.startDate)add([line.periodLabel,line.startDate&&line.endDate?date(line.startDate)+' t/m '+date(line.endDate):''].filter(Boolean).join(' · '),9);if(price.lineDiscountCents)add((line.lineDiscountLabel||'Itemkorting')+': − '+currency(price.lineDiscountCents),9);if(price.setupCostCents)add('Eenmalige opmaak: '+currency(price.setupCostCents),9);}
  y+=4;add('Tegenprestaties: '+currency(invoice.lines.reduce((sum,line)=>sum+line.quantity*line.unitPriceCents,0)));if(total.setupCostCents)add('Eenmalige opmaakkosten: '+currency(total.setupCostCents));if(total.itemDiscountCents)add('Itemkortingen: − '+currency(total.itemDiscountCents));if(invoice.packageSurchargeCents)add('Afzonderlijke pakketmeerprijs: '+currency(invoice.packageSurchargeCents));if(invoice.packageDiscountCents)add('Pakketkorting: − '+currency(invoice.packageDiscountCents));if(invoice.discountCents)add('Aanvullende voorstelkorting: − '+currency(invoice.discountCents));add('Netto: '+currency(total.netCents));for(const group of total.taxGroups)add((group.taxRate==='exempt'?'Vrijgesteld':'Btw '+group.taxRate+'%')+': '+currency(group.taxCents));add('Totaal inclusief btw: '+currency(total.totalCents),14,true);
- add('Betaalafspraken',12,false,true);add(agreement.snapshot.paymentTerms||'Neem voor de betaalgegevens contact op met de sponsorcommissie.');if(invoice.status==='paid')add('Ontvangst geregistreerd op '+date(invoice.paidAt),10,true);
+ add('Betaalafspraken',12,false,true);add(agreement.snapshot.paymentTerms||'Neem voor de betaalgegevens contact op met de sponsorcommissie.');
+ if(paymentUrl){if(y+10>CONTENT_END){doc.addPage();y=25;}doc.setFont('ClubBody','bold');doc.setFontSize(10);doc.setTextColor(...BLUE);const label='Betaal deze factuur via Mollie',width=doc.textWithLink(label,18,y,{url:paymentUrl});doc.setDrawColor(...BLUE);doc.setLineWidth(.2);doc.line(18,y+.8,18+width,y+.8);y+=10;doc.setTextColor(...INK);}
+ if(invoice.status==='paid')add('Ontvangst geregistreerd op '+date(invoice.paidAt),10,true);
  const count=doc.getNumberOfPages();for(let i=1;i<=count;i++){doc.setPage(i);doc.setDrawColor(...LINE);doc.line(18,279,192,279);doc.setFont('ClubBody','normal');doc.setFontSize(8);doc.setTextColor(...MUTED);doc.text(invoice.number+' · Duindorp SV',18,286);doc.text(i+' / '+count,192,286,{align:'right'});}
  doc.setProperties({title:'Sponsorfactuur '+invoice.number,author:'Duindorp SV',creator:'Duindorp SV'});return new Uint8Array(doc.output('arraybuffer'));
 }

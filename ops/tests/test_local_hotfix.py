@@ -143,6 +143,26 @@ class LocalHotfixTests(unittest.TestCase):
     def apply(self):
         self.host.apply(self.host.package_manifest, self.host.archive)
 
+    def followup_fixture(self):
+        signing_containers = copy.deepcopy(self.host.containers)
+        for item in signing_containers.values():
+            item.update(imageId=hotfix.EXPECTED_SIGNING_IMAGE, imageRef=hotfix.EXPECTED_SIGNING_IMAGE,
+                        release=hotfix.EXPECTED_SIGNING_IMAGE)
+        prior_manifest = {**manifest(), 'imageConfigId': hotfix.EXPECTED_SIGNING_CONFIG}
+        previous = dict(schemaVersion=1, status='active', preparedAt='2026-11-27T16:00:00Z',
+                        manifest=prior_manifest, loadedImageId=hotfix.EXPECTED_SIGNING_IMAGE,
+                        previous=dict(current=json.loads(self.host.raw), currentRaw=self.host.raw,
+                                      latestRunIdRaw='1234\n', containers=copy.deepcopy(self.host.containers)),
+                        containers=copy.deepcopy(signing_containers))
+        raw = json.dumps(previous, indent=2) + '\n'
+        configuration.atomic_private(self.host.record, raw)
+        self.host.containers = signing_containers
+        self.host.package_manifest.update(schemaVersion=2, expectedPreviousImageId=hotfix.EXPECTED_SIGNING_IMAGE,
+                                         expectedPreviousConfigId=hotfix.EXPECTED_SIGNING_CONFIG)
+        self.host.binding['RepoTags'] = [hotfix.FOLLOWUP_IMAGE_TAG]
+        self.host.write_archive()
+        return raw
+
     def test_apply_keeps_registered_github_state_and_orders_backup_before_database_work(self):
         self.apply()
         record = json.loads(self.host.record.read_text())
@@ -314,6 +334,113 @@ class LocalHotfixTests(unittest.TestCase):
         self.host.loaded_image['config'].update(Hostname='', AttachStdin=False, OnBuild=None, Volumes=None)
         self.apply()
         self.assertEqual(json.loads(self.host.record.read_text())['status'], 'active')
+
+    def test_followup_keeps_signing_record_and_registered_provenance_in_immutable_history(self):
+        previous = self.followup_fixture()
+        self.apply()
+        record = json.loads(self.host.record.read_text())
+        self.assertEqual(record['schemaVersion'], 2)
+        self.assertEqual(record['status'], 'active')
+        self.assertEqual(record['previous']['hotfixRaw'], previous)
+        digest = hashlib.sha256(previous.encode()).hexdigest()
+        self.assertEqual(record['previous']['hotfixRecordSha256'], digest)
+        history = self.host.state / 'hotfix-history' / (digest + '.json')
+        self.assertEqual(history.read_text(), previous)
+        self.assertEqual(history.stat().st_mode & 0o777, 0o400)
+        self.assertEqual(record['previous']['containers']['worker']['imageId'], hotfix.EXPECTED_SIGNING_IMAGE)
+        self.assertEqual((self.host.state / 'current.json').read_text(), self.host.raw)
+        self.assertEqual((self.host.state / 'latest-run-id').read_text(), '1234\n')
+        original = history.stat().st_mtime_ns
+        self.assertEqual(self.host.archive_record(previous), digest)
+        self.assertEqual(history.stat().st_mtime_ns, original)
+
+    def test_followup_rejects_inactive_or_different_signing_record_before_loading(self):
+        raw = self.followup_fixture()
+        for change in ('inactive', 'config', 'actual', 'registered'):
+            with self.subTest(change=change):
+                value = json.loads(raw)
+                self.host.containers['worker']['imageId'] = hotfix.EXPECTED_SIGNING_IMAGE
+                if change == 'inactive':
+                    value['status'] = 'rolled-back'
+                elif change == 'config':
+                    value['manifest']['imageConfigId'] = 'sha256:' + 'c' * 64
+                elif change == 'actual':
+                    self.host.containers['worker']['imageId'] = 'sha256:' + 'e' * 64
+                else:
+                    value['previous']['latestRunIdRaw'] = '9999'
+                changed = json.dumps(value) + '\n'
+                configuration.atomic_private(self.host.record, changed)
+                with self.assertRaises(hotfix.HotfixError):
+                    self.apply()
+                self.assertFalse(any('load' in args or 'compose' in args for args, _ in self.host.events))
+                self.assertEqual(self.host.record.read_text(), changed)
+                self.host.events.clear()
+
+    def test_followup_backup_failure_keeps_old_record_and_signing_apps(self):
+        previous = self.followup_fixture()
+        self.host.failure = 'backup'
+        with self.assertRaisesRegex(hotfix.HotfixError, 'host-command-failed'):
+            self.apply()
+        self.assertEqual(self.host.record.read_text(), previous)
+        self.assertFalse((self.host.state / 'hotfix-history').exists())
+        self.assertFalse(any('compose' in args for args, _ in self.host.events))
+        self.assertEqual(self.host.containers['worker']['imageId'], hotfix.EXPECTED_SIGNING_IMAGE)
+
+    def test_followup_automatic_rollback_restores_exact_signing_pointer_and_keeps_failed_attempt(self):
+        for failure in ('migration', 'ready', 'up'):
+            with self.subTest(failure=failure):
+                previous = self.followup_fixture()
+                self.host.failure = failure
+                with self.assertRaisesRegex(hotfix.HotfixError, 'previous-images-restored'):
+                    self.apply()
+                self.assertEqual(self.host.record.read_text(), previous)
+                self.assertEqual(self.host.containers['worker']['imageId'], hotfix.EXPECTED_SIGNING_IMAGE)
+                history = [json.loads(path.read_text()) for path in (self.host.state / 'hotfix-history').glob('*.json')]
+                self.assertTrue(any(item['schemaVersion'] == 2 and item['status'] == 'rolled-back' for item in history))
+                self.assertEqual((self.host.state / 'current.json').read_text(), self.host.raw)
+                self.host.events.clear()
+
+    def test_followup_manual_rollback_is_one_hop_and_can_retry_without_deleting_history(self):
+        previous = self.followup_fixture()
+        self.apply()
+        self.host.rollback(followup=True)
+        self.assertEqual(self.host.record.read_text(), previous)
+        self.assertEqual(self.host.containers['web']['imageId'], hotfix.EXPECTED_SIGNING_IMAGE)
+        with self.assertRaisesRegex(hotfix.HotfixError, 'no-active-followup'):
+            self.host.rollback(followup=True)
+        count = len(list((self.host.state / 'hotfix-history').glob('*.json')))
+        self.apply()
+        self.assertEqual(json.loads(self.host.record.read_text())['schemaVersion'], 2)
+        self.assertGreater(len(list((self.host.state / 'hotfix-history').glob('*.json'))), count)
+
+    def test_followup_rollback_refuses_changed_history_or_later_deployment(self):
+        self.followup_fixture()
+        self.apply()
+        record = json.loads(self.host.record.read_text())
+        history = self.host.state / 'hotfix-history' / (record['previous']['hotfixRecordSha256'] + '.json')
+        previous = history.read_text()
+        history.chmod(0o600)
+        history.write_text('changed')
+        start = len(self.host.events)
+        with self.assertRaisesRegex(hotfix.HotfixError, 'history-record-modified'):
+            self.host.rollback(followup=True)
+        self.assertEqual(len(self.host.events), start)
+        history.write_text(previous)
+        history.chmod(0o400)
+        self.host.containers['worker']['imageId'] = 'sha256:' + 'f' * 64
+        with self.assertRaisesRegex(hotfix.HotfixError, 'running-deployment-changed'):
+            self.host.rollback(followup=True)
+        self.assertFalse(any('up' in args for args, _ in self.host.events[start:]))
+
+    def test_followup_manifest_cannot_choose_other_baseline_or_tag(self):
+        self.followup_fixture()
+        for name in ('expectedPreviousImageId', 'expectedPreviousConfigId'):
+            with self.subTest(name=name), self.assertRaisesRegex(hotfix.HotfixError, 'unexpected-followup-baseline'):
+                hotfix.validate_manifest({**self.host.package_manifest, name: 'sha256:' + 'a' * 64})
+        self.host.write_archive(binding={**self.host.binding, 'RepoTags': [hotfix.LOCAL_IMAGE_TAG]})
+        with self.assertRaisesRegex(hotfix.HotfixError, 'unexpected-image-archive-binding'):
+            self.apply()
+        self.assertFalse(any('load' in args for args, _ in self.host.events))
 
     def test_manifest_and_operator_boundary_reject_untrusted_inputs(self):
         for changes in ({'imageConfigId': '--context=other'}, {'sourceSha': 'x'},
