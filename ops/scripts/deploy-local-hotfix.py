@@ -37,6 +37,20 @@ def require(condition, code):
         raise HotfixError(code)
 
 
+def failure_code(error):
+    if isinstance(error, HotfixError):
+        return str(error)
+    # Exception messages and traceback source lines can contain credentials.
+    # Report only the exception class and the last trusted helper's file/line.
+    location, trace = '', error.__traceback__
+    while trace is not None:
+        name = Path(trace.tb_frame.f_code.co_filename).name
+        if name in ('deploy-local-hotfix.py', 'deploy_config.py', 'release.py'):
+            location = ' [' + name + ':' + str(trace.tb_lineno) + ']'
+        trace = trace.tb_next
+    return type(error).__name__ + location
+
+
 def utc_now():
     return datetime.datetime.now(datetime.timezone.utc).isoformat()
 
@@ -165,7 +179,9 @@ class Hotfix:
         raw = self.configuration.read_private(self.state / 'current.json')
         current = json.loads(raw)
         require(set(current) == {'release', 'configuration'}, 'invalid-registered-state')
-        release = self.manifests.validate(current['release'], 'production')
+        # Installed production-only v5 helpers take one argument. Newer shared
+        # helpers retain production as their default, so both validate strictly.
+        release = self.manifests.validate(current['release'])
         require(release['digest'] == EXPECTED_BASE, 'production-baseline-changed')
         installed = json.loads((self.config / 'deploy.json').read_text())
         require(set(installed) == {'dockerHost', 'webPort', 'baseUrl'}
@@ -363,8 +379,7 @@ def main(arguments):
                 sys.stdout.flush()
                 os._exit(0)
             except Exception as error:
-                code = str(error) if isinstance(error, HotfixError) else type(error).__name__
-                print('Lokale hotfix gestopt: ' + code, file=sys.stderr, flush=True)
+                print('Lokale hotfix gestopt: ' + failure_code(error), file=sys.stderr, flush=True)
                 os._exit(1)
         _, result = os.waitpid(child, 0)
         return os.waitstatus_to_exitcode(result)
@@ -376,6 +391,5 @@ if __name__ == '__main__':
     try:
         sys.exit(main(sys.argv[1:]))
     except Exception as error:
-        code = str(error) if isinstance(error, HotfixError) else type(error).__name__
-        print('Lokale hotfix gestopt: ' + code, file=sys.stderr)
+        print('Lokale hotfix gestopt: ' + failure_code(error), file=sys.stderr)
         sys.exit(1)

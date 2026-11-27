@@ -168,6 +168,28 @@ class LocalHotfixTests(unittest.TestCase):
                 self.assertEqual(args[args.index('--pull') + 1], 'never')
             self.assertNotIn('PRIVATE-ENV-MARKER', str(args))
 
+    def test_installed_production_only_release_helper_is_compatible_and_still_rejects_staging(self):
+        path = Path(__file__).parent / 'fixtures' / 'legacy-production-helpers' / 'release.py'
+        # Exact historical helper from 83dc3fb2, before the optional target arg.
+        self.assertEqual(hashlib.sha256(path.read_bytes()).hexdigest(),
+                         '8e69b5cf95ffb27f4b9d0efab2ecb932170f9f93691eb76914705984907c8d4d')
+        spec = importlib.util.spec_from_file_location('legacy_production_release', path)
+        legacy = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(legacy)
+        with self.assertRaises(TypeError):
+            legacy.validate(release(), 'production')
+        self.host.manifests = legacy
+        self.apply()
+        self.assertEqual(json.loads(self.host.record.read_text())['status'], 'active')
+        self.host.record.unlink()
+        self.host.events.clear()
+        registered = json.loads(self.host.raw)
+        registered['release']['workflow'] = '.github/workflows/staging.yml'
+        configuration.atomic_private(self.host.state / 'current.json', json.dumps(registered))
+        with self.assertRaisesRegex(ValueError, 'Unsupported release'):
+            self.apply()
+        self.assertEqual(self.host.events, [])
+
     def test_checksum_or_actual_baseline_mismatch_never_loads_or_deploys(self):
         self.host.package_manifest['imageArchiveSha256'] = 'f' * 64
         with self.assertRaisesRegex(hotfix.HotfixError, 'archive-checksum-mismatch'):
@@ -318,6 +340,19 @@ class LocalHotfixTests(unittest.TestCase):
                 hotfix.Hotfix.command(self.host, ['/fixed/command'], {'PATH': '/usr/bin:/bin'})
         self.assertNotIn('shell', run.call_args.kwargs)
         self.assertEqual(run.call_args.kwargs['stdin'], hotfix.subprocess.DEVNULL)
+
+    def test_unexpected_error_reports_only_class_and_trusted_file_line(self):
+        namespace = {}
+        code = compile("def helper():\n    raise TypeError('PRIVATE-SECRET')\nhelper()\n",
+                       '/PRIVATE-DIRECTORY/release.py', 'exec')
+        try:
+            exec(code, namespace)
+        except TypeError as error:
+            result = hotfix.failure_code(error)
+        self.assertEqual(result, 'TypeError [release.py:2]')
+        self.assertNotIn('PRIVATE', result)
+        self.assertEqual(hotfix.failure_code(hotfix.HotfixError('archive-checksum-mismatch')),
+                         'archive-checksum-mismatch')
 
     def test_shared_deployment_lock_blocks_operator_before_fork_or_service_commands(self):
         lock = self.host.state / 'deploy.lock'
