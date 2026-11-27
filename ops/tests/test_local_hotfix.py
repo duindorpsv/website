@@ -1,11 +1,14 @@
 """Offline deployment/rollback checks; no real Docker, network or production state."""
 import copy
+import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
 import stat
 import sys
+import tarfile
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -25,7 +28,7 @@ spec.loader.exec_module(hotfix)
 
 def manifest():
     return dict(schemaVersion=1, sourceSha='a' * 40, treeSha='c' * 40,
-                imageId='sha256:' + 'd' * 64, imageArchiveSha256='e' * 64,
+                imageConfigId='sha256:' + 'd' * 64, imageArchiveSha256='e' * 64,
                 expectedBaseDigest=hotfix.EXPECTED_BASE, configVersion=5,
                 createdAt='2026-11-27T15:00:00Z', purpose='Sponsor signing links')
 
@@ -50,16 +53,36 @@ class FakeHost(hotfix.Hotfix):
         self.events, self.failure = [], None
         self.package_manifest = manifest()
         self.archive = directory / 'image.tar.gz'
-        self.archive.write_bytes(b'synthetic-image-archive')
-        self.package_manifest['imageArchiveSha256'] = hotfix.sha256_file(self.archive)
-        self.loaded_image = dict(id=self.package_manifest['imageId'], os='linux', architecture='amd64',
-            labels={'org.opencontainers.image.revision': self.package_manifest['sourceSha'],
+        self.image_config = dict(os='linux', architecture='amd64',
+            config=dict(User='node', Env=['NODE_ENV=production'], Entrypoint=['/app/entrypoint.sh'], Cmd=['web'],
+            Labels={'org.opencontainers.image.revision': self.package_manifest['sourceSha'],
                     'nl.duindorpsv.source-tree': self.package_manifest['treeSha'],
-                    'org.opencontainers.image.source': 'https://github.com/duindorpsv/website'})
+                    'org.opencontainers.image.source': 'https://github.com/duindorpsv/website'}),
+            rootfs=dict(type='layers', diff_ids=['sha256:' + hashlib.sha256(b'synthetic-layer').hexdigest()]))
+        self.config_bytes = json.dumps(self.image_config, sort_keys=True).encode()
+        self.package_manifest['imageConfigId'] = 'sha256:' + hashlib.sha256(self.config_bytes).hexdigest()
+        self.binding = dict(Config='blobs/sha256/' + self.package_manifest['imageConfigId'][7:],
+                            RepoTags=[hotfix.LOCAL_IMAGE_TAG], Layers=['layer/layer.tar'])
+        self.write_archive()
+        self.loaded_image = dict(id=self.package_manifest['imageConfigId'], os='linux', architecture='amd64',
+            config=copy.deepcopy(self.image_config['config']),
+            rootfs=dict(Type='layers', Layers=self.image_config['rootfs']['diff_ids']))
         self.old_id = 'sha256:' + 'b' * 64
         self.containers = {service: dict(id=str(index) * 64, imageId=self.old_id,
              imageRef=hotfix.REGISTRY + '@' + hotfix.EXPECTED_BASE,
              release=hotfix.EXPECTED_BASE, running=True) for index, service in enumerate(('web', 'worker'), 1)}
+
+    def write_archive(self, binding=None, config_bytes=None, extra=()):
+        binding = self.binding if binding is None else binding
+        entries = [('manifest.json', json.dumps([binding]).encode()),
+                   (self.binding['Config'], self.config_bytes if config_bytes is None else config_bytes),
+                   ('layer/layer.tar', b'synthetic-layer'), *extra]
+        with tarfile.open(self.archive, mode='w:gz') as archive:
+            for name, contents in entries:
+                item = tarfile.TarInfo(name)
+                item.size = len(contents)
+                archive.addfile(item, io.BytesIO(contents))
+        self.package_manifest['imageArchiveSha256'] = hotfix.sha256_file(self.archive)
 
     def context(self):
         original_lstat = Path.lstat
@@ -93,7 +116,7 @@ class FakeHost(hotfix.Hotfix):
             if 'run' in args and self.failure == args[-1]:
                 raise hotfix.HotfixError('host-command-failed')
             if 'up' in args:
-                new = environment['APP_IMAGE'] == self.package_manifest['imageId']
+                new = environment['APP_IMAGE'] == self.loaded_image['id']
                 for index, service in enumerate(('web', 'worker'), 3):
                     self.containers[service] = dict(id=str(index) * 64, imageId=environment['APP_IMAGE'],
                         imageRef=environment['APP_IMAGE'], release=environment['RELEASE_DIGEST'], running=True)
@@ -105,7 +128,7 @@ class FakeHost(hotfix.Hotfix):
 
     def ready(self, port, image, timeout=120):
         self.events.append((['ready', image], {}))
-        if image == self.package_manifest['imageId'] and self.failure == 'ready':
+        if image == self.loaded_image['id'] and self.failure == 'ready':
             raise hotfix.HotfixError('readiness-failed')
 
 
@@ -124,6 +147,7 @@ class LocalHotfixTests(unittest.TestCase):
         self.apply()
         record = json.loads(self.host.record.read_text())
         self.assertEqual(record['status'], 'active')
+        self.assertEqual(record['loadedImageId'], self.host.loaded_image['id'])
         self.assertEqual(record['previous']['currentRaw'], self.host.raw)
         self.assertEqual(record['previous']['containers']['worker']['imageId'], self.host.old_id)
         self.assertNotIn('PRIVATE-ENV-MARKER', self.host.record.read_text())
@@ -162,8 +186,8 @@ class LocalHotfixTests(unittest.TestCase):
         with self.assertRaisesRegex(hotfix.HotfixError, 'production-baseline-changed'):
             self.apply()
         configuration.atomic_private(self.host.state / 'current.json', self.host.raw)
-        self.host.loaded_image['labels']['nl.duindorpsv.source-tree'] = 'f' * 40
-        with self.assertRaisesRegex(hotfix.HotfixError, 'image-source-binding-mismatch'):
+        self.host.loaded_image['config']['Labels']['nl.duindorpsv.source-tree'] = 'f' * 40
+        with self.assertRaisesRegex(hotfix.HotfixError, 'loaded-image-config-mismatch'):
             self.apply()
         self.assertFalse(self.host.record.exists())
         self.assertFalse(any('compose' in args for args, _ in self.host.events))
@@ -213,8 +237,64 @@ class LocalHotfixTests(unittest.TestCase):
         self.assertEqual((self.host.state / 'current.json').read_text(), self.host.raw)
         self.assertEqual((self.host.state / 'latest-run-id').read_text(), '1234\n')
 
+    def test_containerd_index_and_platform_ids_do_not_replace_portable_config_binding(self):
+        for driver_id in ('sha256:' + '1' * 64, 'sha256:' + '2' * 64):
+            with self.subTest(driver_id=driver_id):
+                self.host.loaded_image['id'] = driver_id
+                self.apply()
+                record = json.loads(self.host.record.read_text())
+                self.assertEqual(record['manifest']['imageConfigId'], self.host.package_manifest['imageConfigId'])
+                self.assertNotEqual(record['manifest']['imageConfigId'], driver_id)
+                self.assertEqual(record['loadedImageId'], driver_id)
+                for args, environment in self.host.events:
+                    if 'compose' in args and 'migration' in args:
+                        self.assertEqual(environment['APP_IMAGE'], driver_id)
+                        self.assertEqual(environment['RELEASE_DIGEST'], driver_id)
+                self.assertEqual(self.host.containers['worker']['imageId'], driver_id)
+                self.host.rollback()
+                self.assertEqual(self.host.containers['worker']['imageId'], self.host.old_id)
+                self.host.record.unlink()
+                self.host.events.clear()
+                for item in self.host.containers.values():
+                    item['imageRef'] = hotfix.REGISTRY + '@' + hotfix.EXPECTED_BASE
+
+    def test_archive_config_hash_and_fixed_tag_are_checked_before_docker_load(self):
+        self.host.write_archive(config_bytes=self.host.config_bytes + b' ')
+        with self.assertRaisesRegex(hotfix.HotfixError, 'image-config-checksum-mismatch'):
+            self.apply()
+        self.assertFalse(any('load' in args for args, _ in self.host.events))
+        self.host.write_archive(binding={**self.host.binding, 'RepoTags': ['other:tag']})
+        with self.assertRaisesRegex(hotfix.HotfixError, 'unexpected-image-archive-binding'):
+            self.apply()
+        self.assertFalse(any('load' in args for args, _ in self.host.events))
+        self.host.write_archive(extra=[('index.json', b'{}')])
+        self.assertEqual(hotfix.archive_config(self.host.archive, self.host.package_manifest), self.host.image_config)
+        self.host.write_archive(extra=[('manifest.json', b'[]')])
+        with self.assertRaisesRegex(hotfix.HotfixError, 'invalid-image-archive-member'):
+            self.apply()
+        self.assertFalse(any('load' in args for args, _ in self.host.events))
+
+    def test_loaded_fixed_tag_must_match_bound_runtime_config_and_rootfs(self):
+        original = copy.deepcopy(self.host.loaded_image)
+        for change in ('config', 'rootfs'):
+            with self.subTest(change=change):
+                self.host.loaded_image = copy.deepcopy(original)
+                if change == 'config':
+                    self.host.loaded_image['config']['Entrypoint'] = ['/other/entrypoint']
+                else:
+                    self.host.loaded_image['rootfs']['Layers'] = ['sha256:' + 'a' * 64]
+                with self.assertRaisesRegex(hotfix.HotfixError, 'loaded-image-config-mismatch'):
+                    self.apply()
+                self.assertFalse(any('compose' in args for args, _ in self.host.events))
+                self.assertFalse(self.host.record.exists())
+
+    def test_classic_daemon_empty_config_defaults_match_same_portable_image(self):
+        self.host.loaded_image['config'].update(Hostname='', AttachStdin=False, OnBuild=None, Volumes=None)
+        self.apply()
+        self.assertEqual(json.loads(self.host.record.read_text())['status'], 'active')
+
     def test_manifest_and_operator_boundary_reject_untrusted_inputs(self):
-        for changes in ({'imageId': '--context=other'}, {'sourceSha': 'x'},
+        for changes in ({'imageConfigId': '--context=other'}, {'sourceSha': 'x'},
                         {'expectedBaseDigest': 'sha256:' + 'f' * 64}, {'createdAt': '2026-11-27'},
                         {'purpose': 'line\nbreak'}, {'command': 'anything'}):
             with self.subTest(changes=changes), self.assertRaises(hotfix.HotfixError):

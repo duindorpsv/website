@@ -6,12 +6,13 @@ import hashlib
 import importlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import pwd
 import re
 import stat
 import subprocess
 import sys
+import tarfile
 import time
 import urllib.request
 
@@ -21,8 +22,9 @@ CONFIG = Path('/etc/duindorp/production')
 STATE = Path('/var/lib/duindorp/production')
 EXPECTED_BASE = 'sha256:2f4e993cf766d66cb645756d057c817ab2f08e5ecf3ffcaeaee03811d5da179a'
 REGISTRY = 'ghcr.io/duindorpsv/website'
+LOCAL_IMAGE_TAG = 'duindorp-sponsor-signing:20261127'
 IMAGE_ID = re.compile(r'sha256:[0-9a-f]{64}')
-MANIFEST_FIELDS = {'schemaVersion', 'sourceSha', 'treeSha', 'imageId', 'imageArchiveSha256',
+MANIFEST_FIELDS = {'schemaVersion', 'sourceSha', 'treeSha', 'imageConfigId', 'imageArchiveSha256',
                    'expectedBaseDigest', 'configVersion', 'createdAt', 'purpose'}
 
 
@@ -44,7 +46,7 @@ def validate_manifest(value):
     require(value['schemaVersion'] == 1 and value['configVersion'] == 5, 'unsupported-manifest')
     for name in ('sourceSha', 'treeSha'):
         require(isinstance(value[name], str) and re.fullmatch(r'[0-9a-f]{40}', value[name]), 'invalid-source-binding')
-    require(isinstance(value['imageId'], str) and IMAGE_ID.fullmatch(value['imageId']), 'invalid-image-id')
+    require(isinstance(value['imageConfigId'], str) and IMAGE_ID.fullmatch(value['imageConfigId']), 'invalid-image-config-id')
     require(isinstance(value['imageArchiveSha256'], str)
             and re.fullmatch(r'[0-9a-f]{64}', value['imageArchiveSha256']), 'invalid-archive-checksum')
     require(value['expectedBaseDigest'] == EXPECTED_BASE, 'unexpected-package-baseline')
@@ -80,6 +82,70 @@ def sha256_file(path):
         for chunk in iter(lambda: source.read(1024 * 1024), b''):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+def source_config(config, manifest):
+    require(isinstance(config, dict) and config.get('os') == 'linux'
+            and config.get('architecture') == 'amd64' and isinstance(config.get('config'), dict),
+            'unexpected-archive-platform')
+    labels = config['config'].get('Labels') or {}
+    require(isinstance(labels, dict) and labels.get('org.opencontainers.image.revision') == manifest['sourceSha']
+            and labels.get('nl.duindorpsv.source-tree') == manifest['treeSha']
+            and labels.get('org.opencontainers.image.source') == 'https://github.com/duindorpsv/website',
+            'image-source-binding-mismatch')
+    root = config.get('rootfs')
+    require(isinstance(root, dict) and root.get('type') == 'layers'
+            and isinstance(root.get('diff_ids'), list) and len(root['diff_ids']) > 0
+            and all(isinstance(item, str) and IMAGE_ID.fullmatch(item) for item in root['diff_ids']),
+            'invalid-archive-rootfs')
+
+
+def archive_config(archive, manifest):
+    """Read only small Docker-save metadata; never unpack an archive on the host."""
+    expected = manifest['imageConfigId'].removeprefix('sha256:')
+    config_names = {expected + '.json', 'blobs/sha256/' + expected}
+    seen, files, config_bytes, binding_bytes = set(), set(), None, None
+    with tarfile.open(archive, mode='r|gz') as source:
+        for member in source:
+            name = member.name
+            path = PurePosixPath(name)
+            require(len(seen) < 10_000 and name not in seen and not path.is_absolute()
+                    and '..' not in path.parts and str(path) == name.rstrip('/')
+                    and (member.isfile() or member.isdir()), 'invalid-image-archive-member')
+            seen.add(name)
+            if member.isfile():
+                files.add(name)
+            if name == 'manifest.json' or name in config_names:
+                require(member.isfile() and 0 < member.size <= 8 * 1024 * 1024, 'invalid-image-archive-metadata')
+                contents = source.extractfile(member).read()
+                if name == 'manifest.json':
+                    binding_bytes = contents
+                else:
+                    require(config_bytes is None, 'ambiguous-image-archive-config')
+                    config_bytes = contents
+    require(binding_bytes is not None and config_bytes is not None, 'image-archive-binding-absent')
+    require('sha256:' + hashlib.sha256(config_bytes).hexdigest() == manifest['imageConfigId'],
+            'image-config-checksum-mismatch')
+    binding = json.loads(binding_bytes)
+    require(isinstance(binding, list) and len(binding) == 1 and isinstance(binding[0], dict)
+            and set(binding[0]) == {'Config', 'RepoTags', 'Layers'}, 'invalid-image-archive-binding')
+    binding = binding[0]
+    require(isinstance(binding['Config'], str) and binding['Config'] in config_names and binding['Config'] in files
+            and binding['RepoTags'] == [LOCAL_IMAGE_TAG]
+            and isinstance(binding['Layers'], list) and len(binding['Layers']) > 0
+            and all(isinstance(name, str) and name in files for name in binding['Layers']),
+            'unexpected-image-archive-binding')
+    config = json.loads(config_bytes)
+    source_config(config, manifest)
+    require(len(binding['Layers']) == len(config['rootfs']['diff_ids']), 'invalid-image-archive-layer-count')
+    return config
+
+
+def runtime_config(value):
+    # Older classic daemons serialize empty/default Config fields that newer
+    # containerd daemons omit. Compare their meaning without dropping port keys.
+    return {key: item for key, item in value.items()
+            if item is not None and item is not False and item not in ('', [], {})}
 
 
 class Hotfix:
@@ -168,11 +234,13 @@ class Hotfix:
 
     def restore(self, record, installed, environment):
         before = record['previous']
+        loaded = record.get('loadedImageId')
+        require(isinstance(loaded, str) and IMAGE_ID.fullmatch(loaded), 'invalid-recorded-image-id')
         self.check_registered(before['currentRaw'], before['latestRunIdRaw'])
         snapshots = self.snapshots(environment, allow_missing=True)
         for service in ('web', 'worker'):
             require(snapshots[service] is None or snapshots[service]['imageId'] in
-                    (record['manifest']['imageId'], before['containers'][service]['imageId']),
+                    (loaded, before['containers'][service]['imageId']),
                     'running-deployment-changed')
         old = before['containers']['web']
         require(old['imageId'] == before['containers']['worker']['imageId'], 'inconsistent-previous-images')
@@ -194,32 +262,35 @@ class Hotfix:
                     and item['release'] == EXPECTED_BASE and item['running'], 'running-baseline-changed')
         require(before['web']['imageId'] == before['worker']['imageId'], 'inconsistent-previous-images')
         require(sha256_file(archive) == manifest['imageArchiveSha256'], 'archive-checksum-mismatch')
+        expected_config = archive_config(archive, manifest)
         self.docker(['load', '--input', str(archive)], environment, timeout=900)
-        template = '{"id":{{json .Id}},"os":{{json .Os}},"architecture":{{json .Architecture}},"labels":{{json .Config.Labels}}}'
-        image = json.loads(self.docker(['image', 'inspect', '--format', template, manifest['imageId']], environment))
-        require(image['id'] == manifest['imageId'] and image['os'] == 'linux' and image['architecture'] == 'amd64',
+        template = '{"id":{{json .Id}},"os":{{json .Os}},"architecture":{{json .Architecture}},"config":{{json .Config}},"rootfs":{{json .RootFS}}}'
+        image = json.loads(self.docker(['image', 'inspect', '--format', template, LOCAL_IMAGE_TAG], environment))
+        require(isinstance(image['id'], str) and IMAGE_ID.fullmatch(image['id'])
+                and image['os'] == 'linux' and image['architecture'] == 'amd64'
+                and isinstance(image['config'], dict) and isinstance(image['rootfs'], dict),
                 'unexpected-loaded-image')
-        labels = image['labels'] or {}
-        require(labels.get('org.opencontainers.image.revision') == manifest['sourceSha']
-                and labels.get('nl.duindorpsv.source-tree') == manifest['treeSha']
-                and labels.get('org.opencontainers.image.source') == 'https://github.com/duindorpsv/website',
-                'image-source-binding-mismatch')
+        require(runtime_config(image['config']) == runtime_config(expected_config['config'])
+                and image['rootfs'].get('Type') == expected_config['rootfs']['type']
+                and image['rootfs'].get('Layers') == expected_config['rootfs']['diff_ids'],
+                'loaded-image-config-mismatch')
+        loaded_id = image['id']
         # Existing backup.sh uses this local image; fail rather than fetching it during the backup.
         self.docker(['image', 'inspect', 'postgres:17-bookworm'], environment)
-        record = dict(schemaVersion=1, status='preparing', preparedAt=utc_now(), manifest=manifest,
+        record = dict(schemaVersion=1, status='preparing', preparedAt=utc_now(), manifest=manifest, loadedImageId=loaded_id,
                       previous=dict(current=current, currentRaw=raw, latestRunIdRaw=latest, containers=before))
         # A failed backup must not restart or replace the running applications.
         self.command([str(self.config / 'backup.sh')], environment, timeout=1800)
         record.update(status='backup-complete', backupCompletedAt=utc_now())
         self.save(record)
         try:
-            updated = {**environment, 'APP_IMAGE': manifest['imageId'], 'RELEASE_DIGEST': manifest['imageId']}
+            updated = {**environment, 'APP_IMAGE': loaded_id, 'RELEASE_DIGEST': loaded_id}
             for profile, service in (('migration', 'migration'), ('bootstrap', 'provision')):
                 self.compose(['--profile', profile, 'run', '--rm', '--no-deps', '--pull', 'never', '-T', service], updated)
             self.compose(['up', '-d', '--pull', 'never', '--wait', '--wait-timeout', '120', 'web', 'worker'], updated)
-            self.ready(installed['webPort'], manifest['imageId'])
+            self.ready(installed['webPort'], loaded_id)
             after = self.snapshots(updated)
-            require(all(item['imageId'] == manifest['imageId'] and item['release'] == manifest['imageId']
+            require(all(item['imageId'] == loaded_id and item['release'] == loaded_id
                         and item['running'] for item in after.values()), 'hotfix-container-mismatch')
             self.check_registered(raw, latest)
             record.update(status='active', appliedAt=utc_now(), containers=after)
