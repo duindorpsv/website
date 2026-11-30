@@ -13,6 +13,8 @@ import {readSponsorConcepts,requestSponsorConcept,deliverSponsorConcept,sponsorC
 import {getSponsorBusinessDetails,createDefaultSponsorContractTemplate} from '../../lib/cms/sponsorship';
 import {getDonorEntries} from '../../lib/cms/donors';
 import {GET,POST} from '../../app/api/sponsorship/[...path]/route';
+import {resendWebhookFixture} from '../helpers/resend-webhook';
+import {parseCmsState} from '../../lib/cms/validation';
 import type {Sponsor} from '../../lib/cms/sponsorship-types';
 
 assertLocalSupabaseTests();const sql=sqlClient();after(closeDb);
@@ -27,6 +29,7 @@ async function fixture(role:string){
 const company=(id:string,ownerId:string):Sponsor=>({id,name:'Fictieve v72 BV',companyNumber:'12345678',vatNumber:'',address:'Teststraat 1',postalCode:'1234 AB',city:'Den Haag',email:'fictief@example.invalid',phone:'',website:'',description:'',logoUrl:'',ownerId,stage:'lead',notes:'',publicProfile:{name:'Fictief',description:'',website:'',logoUrl:''},publicEnabled:false,publicFrom:'',publicUntil:'',createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),demo:false});
 async function capturedSigningCode(since:number){const rows=(await readFile('.runtime/mail-sink.jsonl','utf8')).trim().split('\n').filter(Boolean).map(line=>JSON.parse(line)),mail=rows.reverse().find(row=>row.at>=since&&row.subject==='Je ondertekeningscode voor Duindorp SV');const code=mail?.text.match(/Je code: (\d{8})/)?.[1];assert.ok(code,'Real local signing-code mail must be present');return code;}
 test('agreement composer: pure previews, atomic conversion, immutable custom history, safe provider retry and current access',async t=>{
+ const webhookEvent=await resendWebhookFixture(t,sql);
  const staff=await fixture('sponsorcommissie'),admin=await fixture('admin'),signer=await fixture('sponsor'),other=await fixture('sponsor'),companies=[crypto.randomUUID(),crypto.randomUUID()];
  const read=(cookie=staff.cookie,mode='sponsorship',companyId='')=>workspaceRead(request(cookie,'/api/cms/sponsor-workspace?mode='+mode+'&companyId='+companyId),mode==='portal');
  async function command(name:string,args:unknown[],cookie=staff.cookie,portal=false,companyId=''){const state=await read(cookie,portal?'portal':'sponsorship',companyId);return workspaceCommands(request(cookie),{operationId:crypto.randomUUID(),mode:portal?'portal':'sponsorship',companyId,versions:state.versions,commands:[{name,args,offset:0}]},portal);}
@@ -72,6 +75,10 @@ test('agreement composer: pure previews, atomic conversion, immutable custom his
   const retry={action:'retry',operationId:crypto.randomUUID(),deliveryId};await requestSponsorAgreementDelivery(request(staff.cookie),retry);await requestSponsorAgreementDelivery(request(staff.cookie),retry);fail=false;await deliverSponsorAgreementDelivery(deliveryId);await deliverSponsorAgreementDelivery(deliveryId);
   assert.equal(providerRequests.length,2);assert.equal(providerRequests[0].key,providerRequests[1].key);assert.deepEqual(providerRequests[0].body.attachments,providerRequests[1].body.attachments);assert.equal(hash(Buffer.from(providerRequests[1].body.attachments[0].content,'base64')),originalFileHash);assert.ok(providerRequests[1].body.text.startsWith(message+'\n\n'));assert.match(providerRequests[1].body.html,/Overeenkomst bekijken en ondertekenen/);assert.deepEqual(providerRequests[0].body,providerRequests[1].body);assert.equal(providerRequests[1].body.to[0],process.env.TEST_MAIL_TO);
   history=await readSponsorAgreementComposer(request(staff.cookie,path({deliveryId})));assert.equal(history.deliveries[0].status,'accepted');assert.ok(history.deliveries[0].providerId&&history.deliveries[0].acceptedAt);await assert.rejects(requestSponsorAgreementDelivery(request(staff.cookie),{...retry,operationId:crypto.randomUUID()}),/Alleen een mislukte/);
+  const [before]=await sql`select * from cms_sponsor_agreement_deliveries where id=${deliveryId}`;
+  await webhookEvent('email.clicked',history.deliveries[0].providerId!,'sponsor-agreement-delivery-'+deliveryId);
+  assert.equal((await readSponsorAgreementComposer(request(staff.cookie,path({deliveryId})))).deliveries[0].webhook?.status,'clicked');const view=await read();assert.equal(view.state.sponsorship!.agreementDeliveries!.find(row=>row.id===deliveryId)?.webhook?.status,'clicked');parseCmsState(JSON.stringify(view.state));
+  assert.deepEqual((await sql`select * from cms_sponsor_agreement_deliveries where id=${deliveryId}`)[0],before);
  });}finally{globalThis.fetch=originalFetch;}
  let resendId='',expiredDeliveryId='';
  await t.test('intentional resend preserves the formal document and records a separate message and direct signing link',async()=>{

@@ -10,6 +10,8 @@ import {workspaceCommands} from '../../lib/server/sponsor-commands';
 import {workspaceRead} from '../../lib/server/sponsor-workspace';
 import {deliverSponsorDocumentMail,queueSponsorDocumentMail} from '../../lib/server/sponsor-document-mail';
 import {workspaceLocks} from '../../lib/server/sponsor-access';
+import {parseCmsState} from '../../lib/cms/validation';
+import {resendWebhookFixture} from '../helpers/resend-webhook';
 import type {Sponsor,SponsorBusinessDetails} from '../../lib/cms/sponsorship-types';
 assertLocalSupabaseTests();const sql=sqlClient();after(closeDb);
 const base=process.env.APP_BASE_URL!,agent='document-mail-test-'+crypto.randomUUID();
@@ -25,6 +27,7 @@ async function fixture(role:string){const email='document-mail-'+crypto.randomUU
 const company=(id:string,ownerId:string):Sponsor=>({id,name:'Fictieve documentmail BV',companyNumber:'12345678',vatNumber:'',address:'Teststraat 1',postalCode:'1234 AB',city:'Den Haag',email:'unlinked@example.invalid',phone:'',website:'',description:'',logoUrl:'',ownerId,stage:'lead',notes:'',publicProfile:{name:'Fictief',description:'',website:'',logoUrl:''},publicEnabled:false,publicFrom:'',publicUntil:'',createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),demo:false});
 const business:SponsorBusinessDetails={legalName:'Fictieve documentmail BV',companyNumber:'12345678',registrationExempt:false,registrationExemptionReason:'',vatNumber:'',vatStatus:'not-applicable',address:'Teststraat 1',postalCode:'1234 AB',city:'Den Haag',country:'NL',contactName:'Fictief',contactFunction:'Directeur',contactEmail:'unlinked@example.invalid',invoiceEmail:'unlinked@example.invalid',phone:'',confirmedAt:'',confirmedBy:'',updatedAt:''};
 test('document mail: normal send actions queue atomically, failure, current recipient rights and permanent deduplication',async t=>{
+ const webhookEvent=await resendWebhookFixture(t,sql);
  const staff=await fixture('sponsorcommissie'),admin=await fixture('admin'),signer=await fixture('sponsor'),other=await fixture('sponsor'),companyId=crypto.randomUUID();
  const read=()=>workspaceRead(request(staff.cookie));
  async function command(name:string,args:unknown[],operationId=crypto.randomUUID(),cookie=staff.cookie){const data=await read(),body={operationId,mode:'sponsorship',companyId:'',versions:data.versions,commands:[{name,args,offset:0}]};const result=await workspaceCommands(request(cookie,body),body);await sql`update cms_jobs set run_at='2200-01-01' where kind='sponsor-document-mail' and payload->>'deliveryId' in (select id from cms_sponsor_deliveries where sponsor_id=${companyId}) and status='pending'`;return {body,result};}
@@ -55,6 +58,23 @@ test('document mail: normal send actions queue atomically, failure, current reci
    const mail=(await read()).state.sponsorship!.documentMails!.find(row=>row.referenceId===proposal.id)!;assert.equal(mail.status,'accepted');assert.equal(mail.accepted,1);assert.ok(mail.acceptedAt);assert.ok(!JSON.stringify(mail).includes(signer.email));
    await deliverSponsorDocumentMail(deliveryId);const again=await command('sendSponsorDocumentEmail',[proposal.id,'proposal']);assert.equal(again.result.mailStatus,'accepted');assert.equal(requests.length,2);
   });
+  await t.test('a verified document callback enriches only the staff response and keeps acceptance/document bytes unchanged',async()=>{
+   const [before]=await sql`select * from cms_sponsor_deliveries where id=${deliveryId}`,[record]=await sql`select data,snapshot_bytes,version from cms_sponsor_records where id=${proposal.id}`,[receipt]=await sql`select metadata->'providerIds'->>0 as provider_id from cms_audit where action='sponsor-document-mail-accepted' and request_id=${deliveryId} order by created_at desc limit 1`;
+   await webhookEvent('email.delivered',receipt.provider_id,'sponsor-document-'+deliveryId);
+   const response=await read(),mail=response.state.sponsorship!.documentMails!.find(row=>row.referenceId===proposal.id)!;
+   assert.equal(mail.status,'accepted');assert.equal(mail.webhookSummary?.recipients,1);assert.equal(mail.webhookSummary?.received,1);assert.equal(mail.webhookSummary?.counts.delivered,1);parseCmsState(JSON.stringify(response.state));
+   assert.deepEqual((await sql`select * from cms_sponsor_deliveries where id=${deliveryId}`)[0],before);assert.deepEqual((await sql`select data,snapshot_bytes,version from cms_sponsor_records where id=${proposal.id}`)[0],record);
+  });
+  await t.test('reminder callbacks retain each recipient status without exposing addresses or user identifiers',async()=>{
+   const ids=[crypto.randomUUID(),crypto.randomUUID()];
+   await sql`insert into cms_sponsor_deliveries(id,sponsor_id,user_id,reference_id,kind,status,delivered_at) values (${ids[0]},${companyId},${signer.id},${proposal.id},'renewal','accepted',now()),(${ids[1]},${companyId},${other.id},${proposal.id},'renewal','accepted',now())`;
+   try{
+    await webhookEvent('email.delivered',crypto.randomUUID(),'sponsor-reminder-'+ids[0]);await webhookEvent('email.bounced',crypto.randomUUID(),'sponsor-reminder-'+ids[1]);
+    const response=await read(),reminders=response.state.sponsorship!.reminderMails!.filter(row=>ids.includes(row.id));assert.equal(reminders.length,2);assert.equal(reminders.find(row=>row.id===ids[0])?.webhook?.status,'delivered');assert.equal(reminders.find(row=>row.id===ids[1])?.webhook?.status,'bounced');
+    assert.ok(!JSON.stringify(reminders).includes(signer.email));assert.ok(!JSON.stringify(reminders).includes(signer.id));assert.ok(!JSON.stringify(reminders).includes(other.id));parseCmsState(JSON.stringify(response.state));
+    const portal=await workspaceRead(new Request(new URL('/api/sponsorportal/workspace?mode=portal&companyId='+companyId,base),{headers:{cookie:signer.cookie}}),true);assert.ok(!portal.state.sponsorship!.reminderMails?.length);
+   }finally{await sql`delete from cms_sponsor_deliveries where id in ${sql(ids)}`;}
+  });
  }finally{globalThis.fetch=originalFetch;}
  await t.test('mixed accepted and cancelled recipients retain explicit partial acceptance',async()=>{
   const membership=(await read()).state.sponsorship!.memberships.find(row=>row.userId===other.id&&row.sponsorId===companyId)!;
@@ -63,6 +83,7 @@ test('document mail: normal send actions queue atomically, failure, current reci
   await command('saveMembership',[{...membership,roles:['marketing']}],crypto.randomUUID(),admin.cookie);
   await deliverSponsorDocumentMail(delivery.id);
   const mail=(await read()).state.sponsorship!.documentMails!.find(row=>row.referenceId===proposal.id)!;assert.equal(mail.status,'partial');assert.equal(mail.accepted,1);assert.equal(mail.recipients,2);assert.ok(mail.acceptedAt);
+  assert.equal(mail.webhookSummary?.recipients,2);assert.equal(mail.webhookSummary?.received,1);assert.equal(mail.webhookSummary?.counts.delivered,1,'One recipient webhook never claims that both document recipients received the email');
   const replay=await command('sendSponsorDocumentEmail',[proposal.id,'proposal']);assert.equal(replay.result.mailStatus,'partial');
  });
  const created=await command('createSponsorAgreement',[proposal.id]);assert.equal(created.result.mailStatus,'queued');const agreement=(await read()).state.sponsorship!.agreements.find(row=>row.proposalId===proposal.id)!;

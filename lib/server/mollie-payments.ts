@@ -6,15 +6,16 @@ import {env} from './env';
 import {workspaceActor,freshActor,requireDonorRight,requireWrite,workspaceLocks,requireActiveSponsor,workspaceRate} from './sponsor-access';
 import {readMollieCredential} from './mollie-provider';
 import {resolveMollieServerRoute,readMollieConfiguration} from './mollie-settings';
+import {safeMollieAttempt} from './mollie-webhook-status';
 import {mollieCreateBody,performMollieCreate,molliePaymentRequest,verifyMolliePayment,sourceStream,type MollieAttemptSnapshot,type MollieFinancialSource} from './mollie-payment-core';
 const digest=(value:string)=>createHash('sha256').update(value).digest('hex');
 const inputSchema=z.object({operationId:z.string().uuid(),sourceKind:z.enum(['donors','sponsors']),sourceId:z.string().min(1).max(160),previousAttemptId:z.string().min(1).max(160).optional(),expectedMode:z.enum(['test','live']).optional()}).strict();
 function right(p:Parameters<typeof requireWrite>[0],kind:MollieFinancialSource['kind']){if(kind==='donors')requireDonorRight(p,'invoice');else requireWrite(p,'sponsors','manage');}
 function snapshot(row:any):MollieAttemptSnapshot{if(digest(row.snapshot_bytes)!==row.snapshot_hash)throw new CmsError('payment-integrity','De betaalpoging kon niet worden gecontroleerd.',409);return JSON.parse(row.snapshot_bytes);}
-function safe(row:any){return {id:row.id,status:row.status,providerId:row.provider_id,checkoutUrl:row.checkout_url,errorCode:row.error_code,mode:snapshot(row).mode};}
-async function source(tx:any,kind:MollieFinancialSource['kind'],id:string,openOnly=true){
+const safe=safeMollieAttempt;
+async function source(tx:any,kind:MollieFinancialSource['kind'],id:string,openOnly=true,includeCancelled=false){
  const [row]=await tx`select data,sponsor_id from cms_sponsor_records where id=${id} and kind=${kind==='donors'?'donorInvoices':'invoices'} for update`;
- if(!row||openOnly&&row.data.status!=='open'||!openOnly&&!['open','paid'].includes(row.data.status))throw new CmsError('payment-source','Deze factuur staat niet open.',409);
+ if(!row||openOnly&&row.data.status!=='open'||!openOnly&&!['open','paid',...(includeCancelled?['cancelled']:[])].includes(row.data.status))throw new CmsError('payment-source','Deze factuur staat niet open.',409);
  if(kind==='sponsors')await requireActiveSponsor(tx,row.sponsor_id);
  return {kind,id,number:row.data.number,amountCents:row.data.totalCents} as MollieFinancialSource;
 }
@@ -76,9 +77,9 @@ const invoiceIdentity=z.object({sourceKind:z.enum(['donors','sponsors']),sourceI
 export async function readInvoicePayment(request:Request){
  const input=invoiceIdentity.parse(Object.fromEntries(new URL(request.url).searchParams)),actor=await workspaceActor(request.headers);
  return sqlClient().begin(async tx=>{
-  const p=await freshActor(tx,actor);right(p,input.sourceKind);await source(tx,input.sourceKind,input.sourceId,false);
+  const p=await freshActor(tx,actor);right(p,input.sourceKind);await source(tx,input.sourceKind,input.sourceId,false,true);
   const config=await readMollieConfiguration(tx),mode=config.settings.mode;
-  const [attempt]=await tx`select * from cms_mollie_payment_attempts where source_kind=${input.sourceKind} and source_id=${input.sourceId} and snapshot_bytes::jsonb->>'mode'=${mode} order by created_at desc,id desc limit 1`;
+  const [attempt]=await tx`select a.*,j.payload->>'webhookReceivedAt' as webhook_received_at from cms_mollie_payment_attempts a left join cms_jobs j on j.operation_id='mollie-payment-verify-'||a.id and j.kind='mollie-payment-verify' where a.source_kind=${input.sourceKind} and a.source_id=${input.sourceId} and a.snapshot_bytes::jsonb->>'mode'=${mode} order by a.created_at desc,a.id desc limit 1`;
   let enabled=false,reason='';
   try{const resolved=await resolveMollieServerRoute(sourceStream(input.sourceKind),mode,tx);enabled=resolved.settings.environments[mode].paymentsEnabled;reason=enabled?'':'Activeer online betalen bij de Mollie-instellingen.';}
   catch(error){if(!(error instanceof CmsError))throw error;reason=error.message;}
@@ -121,17 +122,23 @@ export async function processMollieWebhook(providerId:string){
     if(!invoice||invoice.data.status!=='open'||invoice.data.number!==frozen.source.number||invoice.data.totalCents!==frozen.source.amountCents)review=true;
     else{
      await tx`update cms_sponsor_records set data=data||${tx.json({status:'paid',paidAt:new Date().toISOString(),paymentMethod:'mollie',...(frozen.source.kind==='donors'?{paymentReference:providerId}:{})})}::jsonb,version=version+1,updated_at=now() where id=${frozen.source.id}`;
-     await tx`update cms_domain_revision set version=version+1 where id=true`;
      await tx`update cms_mollie_payment_attempts set settled_at=now() where id=${initial.id} and settled_at is null`;
      await tx`insert into cms_audit(id,actor_id,action,request_id,metadata) values (${randomUUID()},null,'mollie-payment-verified',${initial.id},${tx.json({attemptId:initial.id,providerId,sourceId:frozen.source.id,mode:frozen.mode})})`;
     }
    }
    const status=review?'review':current.settled_at?'paid':verified.status;
-   await tx`update cms_mollie_payment_attempts set status=${status},error_code=${review?'financial-review-required':null},updated_at=now() where id=${initial.id}`;
+   await tx`update cms_mollie_payment_attempts set status=${status},error_code=${review?'financial-review-required':null},provider_status=${verified.status},verified_at=now(),updated_at=now() where id=${initial.id}`;
+   // Payment observations are response DTOs too: the live workspace must refresh
+   // for pending/test/review outcomes as well as a newly settled live invoice.
+   await tx`update cms_domain_revision set version=version+1 where id=true`;
   });
  }catch(error){
   // Do not overwrite a newer successful verification while this failure unwinds.
-  if(verificationVersion)await sql`update cms_mollie_payment_attempts set error_code=${error instanceof CmsError?error.code:'payment-verification-unavailable'},updated_at=now() where id=${initial.id} and updated_at::text=${verificationVersion}`;
+  const expectedVersion=verificationVersion;
+  if(expectedVersion)await sql.begin(async tx=>{
+   const changed=await tx`update cms_mollie_payment_attempts set error_code=${error instanceof CmsError?error.code:'payment-verification-unavailable'},updated_at=now() where id=${initial.id} and updated_at::text=${expectedVersion} returning id`;
+   if(changed.length)await tx`update cms_domain_revision set version=version+1 where id=true`;
+  });
   throw error;
  }
 }

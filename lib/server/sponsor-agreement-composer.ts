@@ -1,5 +1,7 @@
 import {createHash,randomUUID} from 'node:crypto';
 import {z} from 'zod';
+import {enrichResendDeliveries} from './resend-status';
+import type {SponsorAgreementDelivery} from '../cms/sponsorship-types';
 import {sqlClient} from '../../db';
 import {createSponsorAgreementFromDraft} from '../cms/sponsorship';
 import {withDomainIds} from '../cms/domain-commands';
@@ -42,7 +44,7 @@ export async function readSponsorAgreementComposer(request:Request){
   try{source=getSponsorAgreementDeliverySource(state,p.id,target);html=getSponsorAgreementDeliveryHtml(state,p.id,target,new URL('/fonts/club-font-9.ttf',env().APP_BASE_URL).href);}catch(reason){error=reason instanceof Error?reason.message:'Dit document is niet beschikbaar.';}
   const rows=state.sponsorship!.agreementDeliveries||[],selected=target.deliveryId?rows.find(row=>row.id===target.deliveryId):undefined,agreementId=source?.agreementId||target.agreementId||selected?.agreementId,proposalId=source?.proposalId||target.proposalId;
   const deliveries=rows.filter(row=>agreementId?row.agreementId===agreementId:proposalId?row.proposalId===proposalId:false);
-  return {source,html,error,deliveries};
+  return {source,html,error,deliveries:await enrichResendDeliveries<SponsorAgreementDelivery>(tx,deliveries,'sponsor-agreement-delivery-')};
  });
 }
 /** A matching existing account is eligible only through its actual company membership. */

@@ -96,8 +96,9 @@ export async function mutateNewsletter(p:Principal,value:unknown){
    await saveNewsletterResource(tx,'newsletter-provider','provider',{webhookSecret:detail.signing_secret,webhookId:detail.id},row?.version||0);
   }else if(input.action==='webhook'){
    const {secret}=z.object({secret:z.string().regex(/^whsec_[A-Za-z0-9+/=_-]{20,500}$/)}).strict().parse(input.data);
-   const [row]=await tx`select version from cms_newsletter_resources where id='newsletter-provider' for update`;
-   await saveNewsletterResource(tx,'newsletter-provider','provider',{webhookSecret:secret},row?.version||0);
+   await tx`select pg_advisory_xact_lock(hashtextextended('newsletter-provider-setup',0))`;
+   const [row]=await tx`select data,version from cms_newsletter_resources where id='newsletter-provider' for update`;
+   await saveNewsletterResource(tx,'newsletter-provider','provider',{...row?.data,webhookSecret:secret},row?.version||0);
   }else if(input.action==='import'){
    result=await importNewsletterBackup(tx,input.data);
   }else if(input.action==='create'||input.action==='article'){

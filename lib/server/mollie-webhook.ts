@@ -16,5 +16,5 @@ export async function queueMollieWebhook(request:Request,providerId:string){
  // Reuse the initial post-create verification task. A callback during a
  // running fetch clears the old lease, so its completion cannot discard the
  // new hint; the worker must fetch the provider's latest state once more.
- await sql`insert into cms_jobs(id,operation_id,kind,payload) values (${randomUUID()},${'mollie-payment-verify-'+attempt.id},'mollie-payment-verify',${sql.json({providerId})}) on conflict(operation_id) do update set status='pending',attempts=0,run_at=now(),lease_until=null,lease_owner=null,last_error=null where cms_jobs.kind='mollie-payment-verify'`;
+ await sql`insert into cms_jobs(id,operation_id,kind,payload) values (${randomUUID()},${'mollie-payment-verify-'+attempt.id},'mollie-payment-verify',${sql.json({providerId,webhookReceivedAt:new Date().toISOString()})}) on conflict(operation_id) do update set payload=cms_jobs.payload||excluded.payload,status='pending',attempts=0,run_at=now(),lease_until=null,lease_owner=null,last_error=null where cms_jobs.kind='mollie-payment-verify'`;
 }

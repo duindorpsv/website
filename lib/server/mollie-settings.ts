@@ -9,6 +9,7 @@ import {has,type Principal} from './permissions';
 import {workspaceActor,freshActor,workspaceRate,donorRight} from './sponsor-access';
 import {fetchMollieCatalog,readMollieCredential,resolveMollieCredential,requireMollieScopes,verifyMollieProfileKey,type MollieCredential} from './mollie-provider';
 import {saveMollieCredential,retireMollieCredential} from './mollie-credentials';
+import {readMollieWebhookSummary} from './mollie-webhook-status';
 
 const RECORD_ID='site-mollie';
 const modes=['test','live'] as const;
@@ -36,7 +37,7 @@ export async function resolveMollieServerRoute(streamCode:string,selectedMode?:M
  return {...config,route,credential};
 }
 async function status(settings:MollieSettings,transaction?:any){return Object.fromEntries(await Promise.all(modes.map(async mode=>{try{const credential=await readMollieCredential(mode,undefined,transaction),{binding}=credential;if(binding.authMode==='advanced-token')requireMollieScopes(credential,['organizations.read','profiles.read','balances.read','payments.read']);const env=settings.environments[mode],reference=credential.source==='stored-api-key'?'stored-api-key':`MOLLIE_${mode.toUpperCase()}_TOKEN`,configured=env.credentialReference===reference&&env.authMode===binding.authMode&&env.currentProfileId===binding.currentProfileId;return [mode,{configured,organizationId:binding.organizationId,bindingId:binding.id,currentProfileId:binding.currentProfileId,authMode:binding.authMode,source:credential.source||'environment',keyPreview:credential.keyPreview||'',reason:configured?'':'Bewaar de koppelinstellingen die bij de beheerde toegang horen.'}];}catch(error){return [mode,{configured:false,organizationId:'',bindingId:'',currentProfileId:'',authMode:settings.environments[mode].authMode,source:'none',keyPreview:'',reason:error instanceof CmsError?error.message:'De accountbinding vereist controle.'}];}})));}
-async function project(config:Awaited<ReturnType<typeof readMollieConfiguration>>,transaction?:any){const paymentsEnabled=config.settings.environments[config.settings.mode].paymentsEnabled;return {...config,connections:await status(config.settings,transaction),paymentsEnabled,executionAllowed:paymentsEnabled};}
+async function project(config:Awaited<ReturnType<typeof readMollieConfiguration>>,transaction?:any){const paymentsEnabled=config.settings.environments[config.settings.mode].paymentsEnabled;return {...config,connections:await status(config.settings,transaction),webhooks:{test:await readMollieWebhookSummary(transaction,'test'),live:await readMollieWebhookSummary(transaction,'live')},paymentsEnabled,executionAllowed:paymentsEnabled};}
 export async function readMollieWorkspace(request:Request){
  const actor=await workspaceActor(request.headers),url=new URL(request.url),summary=url.searchParams.get('stream');
  return sqlClient().begin('isolation level repeatable read read only',async tx=>{
@@ -45,7 +46,7 @@ export async function readMollieWorkspace(request:Request){
    const allowed=!p.teamScoped&&(summary==='sponsors'?has(p,'sponsors','read')||has(p,'sponsors','manage'):summary==='donations'?donorRight(p):false);
    if(!allowed&&!canManageMollieServer(p))throw new CmsError('forbidden','Je hebt geen toegang tot deze betaalstroom.',403);
    const {settings}=await readMollieConfiguration(tx),route=getMollieStreamRoute(settings,summary);
-   return {mode:route.mode,available:route.available,reason:route.reason,profileName:route.profile?.name||'',balanceDescription:route.balance?.description||'',referencePrefix:route.stream?.referencePrefix||'',classificationLabel:route.classificationLabel,paymentsEnabled:settings.environments[route.mode].paymentsEnabled};
+   return {mode:route.mode,available:route.available,reason:route.reason,profileName:route.profile?.name||'',balanceDescription:route.balance?.description||'',referencePrefix:route.stream?.referencePrefix||'',classificationLabel:route.classificationLabel,paymentsEnabled:settings.environments[route.mode].paymentsEnabled,webhook:await readMollieWebhookSummary(tx,route.mode,summary==='sponsors'?'sponsors':'donors')};
   }
   requireManage(p);return project(await readMollieConfiguration(tx),tx);
  });

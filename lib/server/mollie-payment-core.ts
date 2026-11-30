@@ -1,5 +1,6 @@
 import {CmsError} from './errors';
 import type {MollieCredential} from './mollie-provider';
+import {mollieWebhookUrl} from './mollie-webhook-status';
 
 export type MollieFinancialSource={kind:'donors'|'sponsors';id:string;number:string;amountCents:number};
 export type MollieAttemptSnapshot={
@@ -21,7 +22,7 @@ export function mollieCreateBody(snapshot:Omit<MollieAttemptSnapshot,'request'>,
  if(origin.protocol!=='https:'&&!(origin.protocol==='http:'&&['127.0.0.1','localhost'].includes(origin.hostname)))throw new CmsError('payment-origin','Een veilige betaalretour is vereist.',503);
  const body:Record<string,unknown>={amount:{currency:'EUR',value:mollieAmount(snapshot.source.amountCents)},description:snapshot.reference,
   metadata:{streamCode:snapshot.streamCode,reference:snapshot.reference,mode:snapshot.mode,attemptId:snapshot.id,sourceId:snapshot.source.id},
-  redirectUrl:new URL('/betaling',origin).href,webhookUrl:new URL('/api/sponsorship/payments/webhook',origin).href};
+  redirectUrl:new URL('/betaling',origin).href,webhookUrl:mollieWebhookUrl(origin.href)};
  if(binding.authMode==='profile-api-key'){
   if(binding.currentProfileId!==snapshot.profileId)throw new CmsError('payment-binding','De sleutel hoort bij een ander betaalprofiel.',409);
  }else{
