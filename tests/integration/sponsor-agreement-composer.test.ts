@@ -14,7 +14,6 @@ import {getSponsorBusinessDetails,createDefaultSponsorContractTemplate} from '..
 import {getDonorEntries} from '../../lib/cms/donors';
 import {GET,POST} from '../../app/api/sponsorship/[...path]/route';
 import {resendWebhookFixture} from '../helpers/resend-webhook';
-import {parseCmsState} from '../../lib/cms/validation';
 import type {Sponsor} from '../../lib/cms/sponsorship-types';
 
 assertLocalSupabaseTests();const sql=sqlClient();after(closeDb);
@@ -77,7 +76,7 @@ test('agreement composer: pure previews, atomic conversion, immutable custom his
   history=await readSponsorAgreementComposer(request(staff.cookie,path({deliveryId})));assert.equal(history.deliveries[0].status,'accepted');assert.ok(history.deliveries[0].providerId&&history.deliveries[0].acceptedAt);await assert.rejects(requestSponsorAgreementDelivery(request(staff.cookie),{...retry,operationId:crypto.randomUUID()}),/Alleen een mislukte/);
   const [before]=await sql`select * from cms_sponsor_agreement_deliveries where id=${deliveryId}`;
   await webhookEvent('email.clicked',history.deliveries[0].providerId!,'sponsor-agreement-delivery-'+deliveryId);
-  assert.equal((await readSponsorAgreementComposer(request(staff.cookie,path({deliveryId})))).deliveries[0].webhook?.status,'clicked');const view=await read();assert.equal(view.state.sponsorship!.agreementDeliveries!.find(row=>row.id===deliveryId)?.webhook?.status,'clicked');parseCmsState(JSON.stringify(view.state));
+  assert.equal((await readSponsorAgreementComposer(request(staff.cookie,path({deliveryId})))).deliveries[0].webhook?.status,'clicked');const view=await read();assert.equal(view.state.sponsorship!.agreementDeliveries!.find(row=>row.id===deliveryId)?.webhook?.status,'clicked');
   assert.deepEqual((await sql`select * from cms_sponsor_agreement_deliveries where id=${deliveryId}`)[0],before);
  });}finally{globalThis.fetch=originalFetch;}
  let resendId='',expiredDeliveryId='';

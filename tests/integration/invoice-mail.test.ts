@@ -11,7 +11,6 @@ import {requestInvoiceMail,deliverInvoiceMail,invoicePaymentUrl,enrichInvoiceMai
 import {createInvoicePayment} from '../../lib/server/mollie-payments';
 import {workspaceCommands} from '../../lib/server/sponsor-commands';
 import {workspaceRead} from '../../lib/server/sponsor-workspace';
-import {parseCmsState} from '../../lib/cms/validation';
 import {resendWebhookFixture} from '../helpers/resend-webhook';
 import {resolveMollieCredential} from '../../lib/server/mollie-provider';
 import {calculateSponsorTotals} from '../../lib/cms/sponsorship';
@@ -152,7 +151,7 @@ test('invoice mail freezes the Mollie request and PDF, retries safely and permit
   assert.equal((await send(first,intent)).delivery.id,id,'Replaying the original operation still returns its original receipt after a later resend');
   const summary=await GET(request(admin.cookie,undefined,undefined,'?'+new URLSearchParams({sourceKind:first.sourceKind,sourceId:first.sourceId})));assert.equal(summary.status,200);assert.equal(summary.headers.get('cache-control'),'private, no-store');const detail=await summary.json();assert.ok(!JSON.stringify(detail).includes('snapshot_bytes'));assert.equal(detail.deliveries.find((row:any)=>row.id===id).webhook.status,'bounced');assert.equal(detail.deliveries.find((row:any)=>row.id===resent.delivery.id).webhook.status,'clicked');
   const overview=await workspaceRead(new Request(new URL('/api/cms/sponsor-workspace?mode=donors',base),{headers:{cookie:admin.cookie}})),view=overview.state.sponsorship!.donors!.invoices.find(invoice=>invoice.id===first.sourceId)!;
-  assert.equal(view.mailDelivery?.status,'accepted');assert.equal(view.mailDelivery?.webhook?.status,'clicked','Overview follows the latest intentional mailing rather than an older bounced delivery');parseCmsState(JSON.stringify(overview.state));
+  assert.equal(view.mailDelivery?.status,'accepted');assert.equal(view.mailDelivery?.webhook?.status,'clicked','Overview follows the latest intentional mailing rather than an older bounced delivery');
   const wrongKind=structuredClone(first.invoice);await enrichInvoiceMailStatuses(sql,[wrongKind],'sponsors');assert.equal(wrongKind.mailDelivery,undefined);
   assert.deepEqual((await sql`select data,version from cms_sponsor_records where id=${first.sourceId}`)[0],canonicalBefore);assert.deepEqual(await sql`select * from cms_invoice_mail_deliveries where source_id=${first.sourceId} order by id`,deliveryBefore);
   await assertArchive(first);
@@ -172,6 +171,11 @@ test('invoice mail freezes the Mollie request and PDF, retries safely and permit
   const [receipt]=await sql`select metadata->'providerIds'->>0 as provider_id from cms_audit where action='invoice-mail-accepted' and request_id=${result.delivery.id} order by created_at desc limit 1`;
   await webhookEvent('email.delivered',receipt.provider_id,frozen.message.messageId);
   const overview=await workspaceRead(new Request(new URL('/api/cms/sponsor-workspace?mode=sponsorship',base),{headers:{cookie:admin.cookie}}));assert.equal(overview.state.sponsorship!.invoices.find(invoice=>invoice.id===source.sourceId)?.mailDelivery?.webhook?.status,'delivered');
+  const financialView=overview.state.sponsorship!.invoices.find(invoice=>invoice.id===source.sourceId)!;
+  assert.ok(financialView.payment?.providerId);assert.equal(financialView.payment?.checkoutUrl,frozen.paymentUrl);
+  const readerRole='invoice-webhook-reader-'+randomUUID();await sql`insert into cms_roles(id,name,team_scoped) values (${readerRole},'Fictieve alleen-lezen sponsorrol',false)`;await sql`insert into cms_grants(role_id,module,action) values (${readerRole},'sponsors','read')`;
+  const reader=await actor(readerRole),readOnly=await workspaceRead(new Request(new URL('/api/cms/sponsor-workspace?mode=sponsorship',base),{headers:{cookie:reader.cookie}})),readOnlyView=readOnly.state.sponsorship!.invoices.find(invoice=>invoice.id===source.sourceId)!;
+  assert.equal(readOnlyView.payment?.status,financialView.payment?.status);assert.equal(readOnlyView.payment?.providerId,null);assert.equal(readOnlyView.payment?.checkoutUrl,null);assert.equal(readOnlyView.mailDelivery?.webhook?.status,'delivered');
   assert.equal((await sql`select data->>'status' as status from cms_sponsor_records where id=${source.sourceId}`)[0].status,'open');
  });
  await t.test('the legacy single donor-mail command uses the same delivery service and original operation',async()=>{

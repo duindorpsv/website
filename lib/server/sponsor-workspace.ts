@@ -12,7 +12,7 @@ export function parseWorkspaceQuery(url:string):WorkspaceQuery{return query.pars
 export async function workspaceRead(request:Request,portal=false){
  const q=parseWorkspaceQuery(request.url);if(portal)q.mode='portal';else if(q.mode==='portal')throw new CmsError('forbidden','Gebruik het persoonlijke portaal.',403);
  const actor=await workspaceActor(request.headers);
- return sqlClient().begin(async tx=>{
+ return sqlClient().begin('isolation level repeatable read read only',async tx=>{
   const p=await freshActor(tx,actor);
   if(q.mode==='directory'&&!fullDirectory(p)&&!sponsorStaff(p)||q.mode==='sponsorship'&&!sponsorStaff(p)||q.mode==='donors'&&!donorRight(p)||q.mode==='accounts'&&!globalRight(p,'users','manage'))throw new CmsError('forbidden','Je hebt geen toegang tot dit onderdeel.',403);
   const listing=q.mode==='directory'?await directoryListing(tx,p,q):undefined;
@@ -28,7 +28,8 @@ export async function workspaceRead(request:Request,portal=false){
    await enrichInvoiceMailStatuses(tx,invoices,sourceKind);
    const {settings}=await readMollieConfiguration(tx);
    const payments=await readMollieInvoiceStatuses(tx,settings.mode,{sponsors:sourceKind==='sponsors'?invoices.map(i=>i.id):[],donors:sourceKind==='donors'?invoices.map(i=>i.id):[]});
-   for(const invoice of invoices)if(payments[invoice.id])invoice.payment=payments[invoice.id];
+   const financial=sourceKind==='donors'?donorRight(p,'invoice'):globalRight(p,'sponsors','manage');
+   for(const invoice of invoices)if(payments[invoice.id])invoice.payment=financial?payments[invoice.id]:{...payments[invoice.id],checkoutUrl:null,providerId:null};
   }
   const [revision]=await tx`select version from cms_domain_revision where id=true`;
   const read=portal?await tx`select reference_id from cms_sponsor_notification_reads where user_id=${p.id}`:[];

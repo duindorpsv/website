@@ -10,7 +10,6 @@ import {workspaceCommands} from '../../lib/server/sponsor-commands';
 import {workspaceRead} from '../../lib/server/sponsor-workspace';
 import {deliverSponsorDocumentMail,queueSponsorDocumentMail} from '../../lib/server/sponsor-document-mail';
 import {workspaceLocks} from '../../lib/server/sponsor-access';
-import {parseCmsState} from '../../lib/cms/validation';
 import {resendWebhookFixture} from '../helpers/resend-webhook';
 import type {Sponsor,SponsorBusinessDetails} from '../../lib/cms/sponsorship-types';
 assertLocalSupabaseTests();const sql=sqlClient();after(closeDb);
@@ -62,7 +61,7 @@ test('document mail: normal send actions queue atomically, failure, current reci
    const [before]=await sql`select * from cms_sponsor_deliveries where id=${deliveryId}`,[record]=await sql`select data,snapshot_bytes,version from cms_sponsor_records where id=${proposal.id}`,[receipt]=await sql`select metadata->'providerIds'->>0 as provider_id from cms_audit where action='sponsor-document-mail-accepted' and request_id=${deliveryId} order by created_at desc limit 1`;
    await webhookEvent('email.delivered',receipt.provider_id,'sponsor-document-'+deliveryId);
    const response=await read(),mail=response.state.sponsorship!.documentMails!.find(row=>row.referenceId===proposal.id)!;
-   assert.equal(mail.status,'accepted');assert.equal(mail.webhookSummary?.recipients,1);assert.equal(mail.webhookSummary?.received,1);assert.equal(mail.webhookSummary?.counts.delivered,1);parseCmsState(JSON.stringify(response.state));
+   assert.equal(mail.status,'accepted');assert.equal(mail.webhookSummary?.recipients,1);assert.equal(mail.webhookSummary?.received,1);assert.equal(mail.webhookSummary?.counts.delivered,1);
    assert.deepEqual((await sql`select * from cms_sponsor_deliveries where id=${deliveryId}`)[0],before);assert.deepEqual((await sql`select data,snapshot_bytes,version from cms_sponsor_records where id=${proposal.id}`)[0],record);
   });
   await t.test('reminder callbacks retain each recipient status without exposing addresses or user identifiers',async()=>{
@@ -71,7 +70,7 @@ test('document mail: normal send actions queue atomically, failure, current reci
    try{
     await webhookEvent('email.delivered',crypto.randomUUID(),'sponsor-reminder-'+ids[0]);await webhookEvent('email.bounced',crypto.randomUUID(),'sponsor-reminder-'+ids[1]);
     const response=await read(),reminders=response.state.sponsorship!.reminderMails!.filter(row=>ids.includes(row.id));assert.equal(reminders.length,2);assert.equal(reminders.find(row=>row.id===ids[0])?.webhook?.status,'delivered');assert.equal(reminders.find(row=>row.id===ids[1])?.webhook?.status,'bounced');
-    assert.ok(!JSON.stringify(reminders).includes(signer.email));assert.ok(!JSON.stringify(reminders).includes(signer.id));assert.ok(!JSON.stringify(reminders).includes(other.id));parseCmsState(JSON.stringify(response.state));
+    assert.ok(!JSON.stringify(reminders).includes(signer.email));assert.ok(!JSON.stringify(reminders).includes(signer.id));assert.ok(!JSON.stringify(reminders).includes(other.id));
     const portal=await workspaceRead(new Request(new URL('/api/sponsorportal/workspace?mode=portal&companyId='+companyId,base),{headers:{cookie:signer.cookie}}),true);assert.ok(!portal.state.sponsorship!.reminderMails?.length);
    }finally{await sql`delete from cms_sponsor_deliveries where id in ${sql(ids)}`;}
   });

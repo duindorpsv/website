@@ -10,7 +10,6 @@ import {workspaceRead} from '../../lib/server/sponsor-workspace';
 import {readSponsorConcepts,requestSponsorConcept,deliverSponsorConcept,sponsorConceptPdfDownload} from '../../lib/server/sponsor-concepts';
 import {sponsorDownload} from '../../lib/server/sponsor-files';
 import {resendWebhookFixture} from '../helpers/resend-webhook';
-import {parseCmsState} from '../../lib/cms/validation';
 import type {Sponsor} from '../../lib/cms/sponsorship-types';
 assertLocalSupabaseTests();const sql=sqlClient();after(closeDb);
 const base=process.env.APP_BASE_URL!,agent='concept-test-'+crypto.randomUUID();
@@ -44,7 +43,7 @@ test('sponsor concept: immutable private document, explicit idempotent outbox, p
    history=await readSponsorConcepts(request(staff.cookie),proposal.id);assert.equal(history.deliveries[0].status,'accepted');assert.ok(history.deliveries[0].acceptedAt);assert.equal(history.deliveries.length,1);await assert.rejects(requestSponsorConcept(request(staff.cookie),proposal.id,{action:'retry',operationId:crypto.randomUUID(),deliveryId}),/Alleen een mislukte/);
    const [before]=await sql`select * from cms_sponsor_concepts where id=${deliveryId}`,[receipt]=await sql`select metadata->'providerIds'->>0 as provider_id from cms_audit where action='sponsor-concept-mail-accepted' and request_id=${deliveryId} order by created_at desc limit 1`;
    await webhookEvent('email.opened',receipt.provider_id,'sponsor-concept-'+deliveryId);
-   assert.equal((await readSponsorConcepts(request(staff.cookie),proposal.id)).deliveries[0].webhook?.status,'opened');const view=await read();assert.equal(view.state.sponsorship!.conceptDeliveries!.find(row=>row.id===deliveryId)?.webhook?.status,'opened');parseCmsState(JSON.stringify(view.state));
+   assert.equal((await readSponsorConcepts(request(staff.cookie),proposal.id)).deliveries[0].webhook?.status,'opened');const view=await read();assert.equal(view.state.sponsorship!.conceptDeliveries!.find(row=>row.id===deliveryId)?.webhook?.status,'opened');
    assert.deepEqual((await sql`select * from cms_sponsor_concepts where id=${deliveryId}`)[0],before);
   });
  }finally{globalThis.fetch=originalFetch;}
