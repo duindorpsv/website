@@ -1,0 +1,193 @@
+import assert from 'node:assert/strict';
+import {after,test} from 'node:test';
+import {createHash,randomUUID} from 'node:crypto';
+import postgres from 'postgres';
+import {databaseOptions} from '../../lib/server/database-config';
+import {sqlClient,closeDb} from '../../db';
+import {getAuth,deliverEmailCode} from '../../lib/server/auth';
+import {archiveDonorInvoice,donorInvoiceDownload} from '../../lib/server/donor-invoices';
+import {getObject} from '../../lib/server/storage';
+import {requestInvoiceMail,deliverInvoiceMail,invoicePaymentUrl,type InvoiceMailRuntime} from '../../lib/server/invoice-mail';
+import {createInvoicePayment} from '../../lib/server/mollie-payments';
+import {workspaceCommands} from '../../lib/server/sponsor-commands';
+import {resolveMollieCredential} from '../../lib/server/mollie-provider';
+import {calculateSponsorTotals} from '../../lib/cms/sponsorship';
+import {createMollieSettings as newMollieSettings} from '../../lib/cms/mollie';
+import {donorInvoiceSchema} from '../../lib/cms/sponsorship-schema';
+import {workspaceLocks} from '../../lib/server/sponsor-access';
+import {GET,POST} from '../../app/api/sponsorship/invoice-mail/route';
+import {assertLocalSupabaseTests,authCookies,authPost} from '../helpers/supabase-auth';
+import {capturedEmailCode} from '../helpers/email-code';
+import {sponsorPdfFixture} from '../helpers/sponsor-pdf-fixture';
+import type {DonorInvoice,SponsorInvoice} from '../../lib/cms/sponsorship-types';
+
+assertLocalSupabaseTests();
+const migrationUrl=process.env.MIGRATION_DATABASE_URL||process.env.DATABASE_URL!;assert.ok(['127.0.0.1','localhost'].includes(new URL(migrationUrl).hostname));
+const sql=sqlClient(),inspection=postgres(migrationUrl,databaseOptions(1));after(async()=>{await inspection.end();await closeDb();});
+const base=process.env.APP_BASE_URL!,digest=(value:string|Uint8Array)=>createHash('sha256').update(value).digest('hex');
+type Source={sourceKind:'donors'|'sponsors';sourceId:string;number:string;amountCents:number};
+function request(cookie:string,value?:unknown,origin=new URL(base).origin,query=''){
+ return new Request(new URL('/api/sponsorship/invoice-mail'+query,base),{method:value?'POST':'GET',headers:{cookie,origin,'Content-Type':'application/json'},...(value?{body:JSON.stringify(value)}:{})});
+}
+async function actor(role:string){
+ const email='invoice-mail-'+randomUUID()+'@example.invalid',{user}=await getAuth().api.createUser({body:{email,name:'Fictieve factuurbeheerder',password:randomUUID()+randomUUID()}});
+ await sql`insert into cms_memberships(user_id,role_id) values (${user.id},${role})`;
+ const since=Date.now(),response=await authPost('email-code/request',{email}),cookie=authCookies(response),nonce=/duindorp-login=([a-f0-9]{64})/.exec(cookie)?.[1];assert.ok(nonce);
+ const operation='login-'+digest(nonce),[job]=await sql`select id,payload from cms_jobs where operation_id=${operation}`;assert.ok(job);
+ await deliverEmailCode(job.payload,'<'+operation+'@duindorp.invalid>');await sql`update cms_jobs set status='done' where id=${job.id}`;
+ const signed=await authPost('email-code/verify',{email,code:await capturedEmailCode(email,since)},cookie);assert.equal(signed.status,200);
+ return {...user,cookie:authCookies(signed)};
+}
+
+test('invoice mail freezes the Mollie request and PDF, retries safely and permits intentional resends',{timeout:120000},async t=>{
+ const originalFetch=globalThis.fetch,secrets=['MOLLIE_LIVE_TOKEN','MOLLIE_LIVE_BINDING'] as const,previous=Object.fromEntries(secrets.map(key=>[key,process.env[key]])),[oldConfig]=await sql`select * from cms_records where id='site-mollie'`;
+ const sources:Source[]=[],deliveries:string[]=[],createdBodies=new Map<string,string>(),provider=new Map<string,{body:any;status:string}>(),mail:{body:string;key:string}[]=[];
+ let rejectMail=false,createCalls=0,providerGets=0;
+ t.after(async()=>{
+  globalThis.fetch=originalFetch;
+  if(deliveries.length)await sql`update cms_jobs set status='cancelled',lease_owner=null,lease_until=null where kind='invoice-mail' and payload->>'deliveryId' in ${sql(deliveries)}`;
+  if(sources.length)await sql`update cms_jobs set status='cancelled',lease_owner=null,lease_until=null where kind='mollie-payment-verify' and payload->>'providerId' in (select provider_id from cms_mollie_payment_attempts where source_id in ${sql(sources.map(row=>row.sourceId))})`;
+  await sql`delete from cms_records where id='site-mollie'`;if(oldConfig)await sql`insert into cms_records ${sql(oldConfig)}`;
+  for(const key of secrets){if(previous[key]===undefined)delete process.env[key];else process.env[key]=previous[key];}
+ });
+ process.env.MOLLIE_LIVE_TOKEN='live_synthetic_invoice_mail_never_sent';
+ process.env.MOLLIE_LIVE_BINDING=JSON.stringify({clubId:'duindorpsv',organizationId:'org_invoicefixture',mode:'live',authMode:'advanced-token',credentialKind:'oauth',currentProfileId:'',scopes:['organizations.read','profiles.read','balances.read','payments.read','payments.write'],testmodeParameter:true});
+ const settings=newMollieSettings();settings.mode='live';settings.environments.live.paymentsEnabled=true;
+ async function saveConfiguration(){await sql`insert into cms_records(id,module,title,draft) values ('site-mollie','mollieSettings','Fictieve factuurmailbetalingen',${sql.json(settings as any)}) on conflict(id) do update set draft=excluded.draft`;}
+ await saveConfiguration();
+ const admin=await actor('admin'),portal=await actor('sponsor');
+ const credential=resolveMollieCredential('live'),checkedAt=new Date().toISOString();
+ settings.environments.live.credentialReference='MOLLIE_LIVE_TOKEN';
+ settings.environments.live.catalog={source:'provider',organizationId:credential.binding.organizationId,bindingId:credential.binding.id,fetchedAt:checkedAt,profiles:[{id:'pfl_invoicefixture',name:'Fictief factuurprofiel',website:'https://example.invalid',status:'verified',canReceivePayments:true,mode:'live',readinessCheckedAt:checkedAt}],balances:[{id:'bal_invoicefixture',description:'Fictieve EUR-balans',currency:'EUR',status:'active',mode:'live'}],links:[{profileId:'pfl_invoicefixture',balanceId:'bal_invoicefixture',verifiedBy:'manual',verifiedAt:checkedAt,evidence:'Uitsluitend lokale provideradapter'}]};
+ settings.environments.live.streams=settings.environments.live.streams.map(row=>({...row,enabled:row.code!=='webshop',profileId:row.code!=='webshop'?'pfl_invoicefixture':''}));await saveConfiguration();
+ const resolved={settings,version:1,configHash:'invoice-mail-local-adapter',credential,route:{mode:'live',available:true,profile:{id:'pfl_invoicefixture'},balance:{id:'bal_invoicefixture'},link:{verifiedBy:'manual',verifiedAt:new Date().toISOString()},stream:{referencePrefix:'FACT'}}};
+ const transport:typeof fetch=async(url,init)=>{
+  assert.equal(url,'https://api.mollie.com/v2/payments');assert.equal(init?.method,'POST');createCalls++;
+  const body=JSON.parse(String(init?.body)),id=body.metadata.attemptId,key=new Headers(init?.headers).get('Idempotency-Key')!;
+  if(createdBodies.has(key))assert.equal(createdBodies.get(key),String(init?.body));else createdBodies.set(key,String(init?.body));
+  const providerId='tr_'+id.replaceAll('-','');provider.set(providerId,{body,status:'open'});
+  return Response.json({id:providerId,_links:{checkout:{href:'https://www.mollie.com/checkout/select-method/'+providerId}}});
+ };
+ const runtime:Partial<InvoiceMailRuntime>={createPayment:(req,value)=>createInvoicePayment(req,value,{resolveRoute:async()=>resolved as any,readConfiguration:async()=>resolved as any,transport})};
+ globalThis.fetch=async(url,init)=>{
+  const target=new URL(String(url));
+  if(target.origin==='https://api.mollie.com'){
+   if(init?.method==='POST')return transport(url,init);
+   assert.equal(init?.method,undefined);assert.match(target.pathname,/^\/v2\/payments\/tr_[a-zA-Z0-9]+$/);providerGets++;
+   const id=target.pathname.split('/').at(-1)!,row=provider.get(id);assert.ok(row,'Only a known synthetic payment may be fetched');
+   return Response.json({id,profileId:'pfl_invoicefixture',mode:'live',amount:row.body.amount,metadata:row.body.metadata,status:row.status,_embedded:{refunds:[],chargebacks:[]}});
+  }
+  assert.ok(['127.0.0.1','localhost'].includes(target.hostname),'Integration tests never contact external services');
+  if(target.origin===new URL(process.env.TEST_MAIL_API_URL!).origin&&init?.method==='POST'){
+   const body=String(init.body);mail.push({body,key:new Headers(init.headers).get('Idempotency-Key')!});
+   if(rejectMail)return new Response('{}',{status:503});
+  }
+  return originalFetch(url,init);
+ };
+ async function donor():Promise<Source&{invoice:DonorInvoice;document:any;archived:Uint8Array}>{
+  const id=randomUUID(),now=new Date().toISOString(),lines=[{id:randomUUID(),itemId:'',name:'Fictieve vaste bijdrage',description:'Financiële archiefcontrole',quantity:1,unitPriceCents:1001,taxRate:'0',startDate:'2026-11-27',endDate:''}];
+  const invoice=donorInvoiceSchema.parse({id,donorId:randomUUID(),contributionId:randomUUID(),number:'MAIL-'+id,issueDate:'2026-11-27',dueDate:'2026-12-27',status:'open',issuer:{legalName:'Fictieve testclub',address:'Teststraat 1',companyNumber:'',email:'club@example.invalid'},recipient:{id:randomUUID(),name:'Fictieve maildonateur',kind:'person',email:'donor-'+id+'@example.invalid',phone:'',address:'Teststraat 2',postalCode:'1234 AB',city:'Teststad',notes:'',active:true,createdAt:now,updatedAt:now},lines,totals:calculateSponsorTotals(lines as any),totalCents:1001,paidAt:'',paymentMethod:'none',createdAt:now});
+  await sql.begin(async tx=>{await workspaceLocks(tx);await tx`insert into cms_sponsor_records(id,kind,data) values (${id},'donorInvoices',${tx.json(invoice)})`;await archiveDonorInvoice(tx,invoice,admin.id,[]);});
+  const source={sourceKind:'donors' as const,sourceId:id,number:invoice.number,amountCents:invoice.totalCents};sources.push(source);
+  const [document]=await sql`select * from cms_donor_invoice_documents where invoice_id=${id}`;
+  return {...source,invoice,document,archived:await getObject(document.storage_key)};
+ }
+ async function sponsor():Promise<Source>{
+  const state=sponsorPdfFixture(),agreement=state.sponsorship!.agreements[0],id=randomUUID(),companyId=randomUUID();
+  const company={...state.sponsorship!.sponsors.find(row=>row.id===agreement.sponsorId)!,id:companyId,name:'Fictieve mailpartner '+id};
+  agreement.id=randomUUID();agreement.sponsorId=companyId;agreement.number='OV-'+id;agreement.proposalId=randomUUID();
+  const lines=[{id:randomUUID(),itemId:'',name:'Fictieve sponsorprestatie',description:'Vastgelegde factuur',quantity:1,unitPriceCents:1001,taxRate:'0' as const}],totals=calculateSponsorTotals(lines);
+  const invoice:SponsorInvoice={id,sponsorId:companyId,agreementId:agreement.id,number:'SPMAIL-'+id,issueDate:'2026-11-27',dueDate:'2026-12-27',status:'open',lines,discountCents:0,totals,totalCents:totals.totalCents,paidAt:'',paymentMethod:'none',createdAt:new Date().toISOString()};
+  await sql.begin(async tx=>{await workspaceLocks(tx);await tx`insert into cms_sponsor_companies(id,data) values (${companyId},${tx.json(company)})`;await tx`insert into cms_sponsor_records(id,kind,sponsor_id,data,snapshot_bytes) values (${agreement.id},'agreements',${companyId},${tx.json(agreement)},${agreement.snapshotBytes!}),(${id},'invoices',${companyId},${tx.json(invoice)},null)`;await tx`insert into cms_sponsor_documents(agreement_id,sponsor_id,snapshot_bytes,document_hash,document_version) values (${agreement.id},${companyId},${agreement.snapshotBytes!},${agreement.documentHash},${agreement.version})`;});
+  const source={sourceKind:'sponsors' as const,sourceId:id,number:invoice.number,amountCents:invoice.totalCents};sources.push(source);return source;
+ }
+ const input=(source:Source,action:'send'|'retry'='send',deliveryId?:string)=>({sourceKind:source.sourceKind,sourceId:source.sourceId,operationId:randomUUID(),action,...(deliveryId?{deliveryId}:{})});
+ async function send(source:Source,body=input(source)){
+  const result=await requestInvoiceMail(request(admin.cookie,body),body,runtime);deliveries.push(result.delivery.id);return result;
+ }
+ async function assertArchive(source:Awaited<ReturnType<typeof donor>>){
+  const [row]=await sql`select * from cms_donor_invoice_documents where invoice_id=${source.sourceId}`;
+  assert.deepEqual(row,source.document);assert.equal(digest(await getObject(row.storage_key)),digest(source.archived));
+ }
+ const first=await donor();
+ await t.test('authorization, CSRF and non-live mode prevent preparation or provider calls',async()=>{
+  const body=input(first),before=createCalls;
+  assert.equal((await POST(request('',body))).status,401);
+  assert.equal((await POST(request(portal.cookie,body))).status,403);
+  assert.equal((await POST(request(admin.cookie,body,'https://unrelated.example.invalid'))).status,403);
+  await assert.rejects(requestInvoiceMail(request(admin.cookie,body),body,{...runtime,readPayment:async()=>({mode:'test',enabled:true,attempt:null}) as any}),(error:any)=>error.code==='invoice-mail-live');
+  settings.environments.live.paymentsEnabled=false;await saveConfiguration();
+  await assert.rejects(send(first),(error:any)=>error.code==='invoice-mail-live');
+  settings.environments.live.paymentsEnabled=true;await saveConfiguration();
+  assert.equal(createCalls,before);assert.equal((await sql`select id from cms_invoice_mail_deliveries where source_id=${first.sourceId}`).length,0);
+ });
+ await t.test('an uncertain mail retry keeps its ID, body, payment and PDF; explicit resend creates a new intent',async()=>{
+  const intent=input(first),created=await send(first,intent),id=created.delivery.id,[row]=await sql`select * from cms_invoice_mail_deliveries where id=${id}`,frozen=JSON.parse(row.snapshot_bytes);
+  const [access]=await inspection`select c.relrowsecurity,has_table_privilege('anon','cms_invoice_mail_deliveries','select') as anon,has_table_privilege('authenticated','cms_invoice_mail_deliveries','select') as authenticated,has_table_privilege('service_role','cms_invoice_mail_deliveries','select') as service from pg_class c where c.oid='cms_invoice_mail_deliveries'::regclass`;
+  assert.equal(access.relrowsecurity,true);assert.equal(access.anon,false);assert.equal(access.authenticated,false);assert.equal(access.service,false);
+  await assert.rejects(inspection.begin(async tx=>{await tx`set local role anon`;await tx`select snapshot_bytes from cms_invoice_mail_deliveries where id=${id}`;}),(error:any)=>error.code==='42501');
+  await assert.rejects(inspection`update cms_invoice_mail_deliveries set snapshot_bytes='{}' where id=${id}`,/onveranderlijk/);
+  await assert.rejects(inspection`delete from cms_invoice_mail_deliveries where id=${id}`,/bewaard/);
+  assert.equal(row.snapshot_hash,digest(row.snapshot_bytes));assert.equal(frozen.pdfHash,digest(Buffer.from(frozen.message.attachments[0].content,'base64')));
+  assert.ok(Buffer.from(frozen.message.attachments[0].content,'base64').toString('latin1').includes('/URI ('+frozen.paymentUrl+')'));
+  assert.match(frozen.message.html,/Factuur betalen via Mollie/);assert.ok(frozen.message.text.includes(frozen.paymentUrl));assert.equal(frozen.message.to[0],first.invoice.recipient.email);
+  assert.equal((await send(first,intent)).delivery.id,id);const before=mail.length;rejectMail=true;
+  await assert.rejects(deliverInvoiceMail(id),(error:any)=>error.code==='mail-rejected');rejectMail=false;
+  assert.equal((await sql`select status from cms_invoice_mail_deliveries where id=${id}`)[0].status,'failed');
+  const retry=await send(first,input(first,'retry',id));assert.equal(retry.delivery.id,id);await deliverInvoiceMail(id);
+  assert.equal(mail.length,before+2);assert.deepEqual(mail.at(-1),mail.at(-2));
+  const accepted=(await sql`select * from cms_invoice_mail_deliveries where id=${id}`)[0];assert.equal(accepted.status,'accepted');assert.equal(accepted.snapshot_bytes,row.snapshot_bytes);
+  await deliverInvoiceMail(id);assert.equal(mail.length,before+2);
+  const resent=await send(first);assert.notEqual(resent.delivery.id,id);const [newRow]=await sql`select * from cms_invoice_mail_deliveries where id=${resent.delivery.id}`,newFrozen=JSON.parse(newRow.snapshot_bytes);
+  assert.equal(newFrozen.financialHash,frozen.financialHash);assert.equal(newFrozen.attemptId,frozen.attemptId);assert.equal(newFrozen.paymentUrl,frozen.paymentUrl);assert.notEqual(newFrozen.message.messageId,frozen.message.messageId);
+  await deliverInvoiceMail(resent.delivery.id);assert.notEqual(mail.at(-1)!.key,mail.at(-2)!.key);
+  assert.equal((await send(first,intent)).delivery.id,id,'Replaying the original operation still returns its original receipt after a later resend');
+  const summary=await GET(request(admin.cookie,undefined,undefined,'?'+new URLSearchParams({sourceKind:first.sourceKind,sourceId:first.sourceId})));assert.equal(summary.status,200);assert.equal(summary.headers.get('cache-control'),'private, no-store');assert.ok(!JSON.stringify(await summary.json()).includes('snapshot_bytes'));
+  await assertArchive(first);
+ });
+ await t.test('concurrent replay of one operation renews an expired payment once and queues one mail',async()=>{
+  const source=await donor(),initial=await createInvoicePayment(request(admin.cookie),{operationId:randomUUID(),sourceKind:source.sourceKind,sourceId:source.sourceId,expectedMode:'live'},{resolveRoute:async()=>resolved as any,readConfiguration:async()=>resolved as any,transport});
+  provider.get(initial.providerId!)!.status='expired';const keysBefore=createdBodies.size;
+  const intent=input(source),[one,two]=await Promise.all([send(source,intent),send(source,intent)]);assert.equal(one.delivery.id,two.delivery.id);
+  assert.equal(createdBodies.size,keysBefore+1);const attempts=await sql`select id,status from cms_mollie_payment_attempts where source_id=${source.sourceId}`;assert.equal(attempts.length,2);assert.equal(attempts.filter(row=>row.status==='open').length,1);
+  assert.equal((await sql`select id from cms_invoice_mail_deliveries where source_id=${source.sourceId}`).length,1);
+  const before=mail.length;await Promise.all([deliverInvoiceMail(one.delivery.id),deliverInvoiceMail(one.delivery.id)]);assert.equal(mail.length,before+1);await assertArchive(source);
+ });
+ await t.test('sponsor invoices use the captured billing address and a direct clickable payment PDF',async()=>{
+  const source=await sponsor(),result=await send(source),[row]=await sql`select snapshot_bytes from cms_invoice_mail_deliveries where id=${result.delivery.id}`,frozen=JSON.parse(row.snapshot_bytes);
+  assert.equal(frozen.message.to[0],'administratie@example.invalid');assert.ok(Buffer.from(frozen.message.attachments[0].content,'base64').toString('latin1').includes('/URI ('+frozen.paymentUrl+')'));
+  const before=mail.length;await deliverInvoiceMail(result.delivery.id);assert.equal(mail.length,before+1);
+  assert.equal((await sql`select data->>'status' as status from cms_sponsor_records where id=${source.sourceId}`)[0].status,'open');
+ });
+ await t.test('the legacy single donor-mail command uses the same delivery service and original operation',async()=>{
+  const source=await donor(),[record]=await sql`select version from cms_sponsor_records where id=${source.sourceId}`,operationId=randomUUID(),key='record:'+source.sourceId;
+  const body={operationId,mode:'donors',companyId:'',versions:{[key]:Number(record.version)},commands:[{name:'sendDonorInvoice',args:[source.sourceId],offset:0}]};
+  const result=await workspaceCommands(request(admin.cookie,body),body);deliveries.push(result.delivery.id);
+  assert.equal(result.delivery.status,'queued');assert.equal(result.versions[key],Number(record.version)+1);
+  const replay=await workspaceCommands(request(admin.cookie,body),body);assert.equal(replay.delivery.id,result.delivery.id);
+  assert.equal((await sql`select id from cms_invoice_mail_deliveries where operation_id=${operationId}::uuid`).length,1);
+  const [row]=await sql`select snapshot_bytes from cms_invoice_mail_deliveries where id=${result.delivery.id}`,frozen=JSON.parse(row.snapshot_bytes);
+  assert.ok(frozen.message.text.includes(frozen.paymentUrl));assert.ok(Buffer.from(frozen.message.attachments[0].content,'base64').toString('latin1').includes('/URI ('+frozen.paymentUrl+')'));
+  const before=mail.length;await deliverInvoiceMail(result.delivery.id);assert.equal(mail.length,before+1);await assertArchive(source);
+ });
+ await t.test('disabling a configured stream blocks queued delivery and retry and removes the download payment link',async()=>{
+  const source=await donor(),result=await send(source),stream=settings.environments.live.streams.find(row=>row.code==='donations')!,before=mail.length,gets=providerGets;
+  stream.enabled=false;await saveConfiguration();
+  try{
+   await assert.rejects(deliverInvoiceMail(result.delivery.id),(error:any)=>error.code==='mollie-route-unavailable');
+   await assert.rejects(send(source,input(source,'retry',result.delivery.id)),(error:any)=>error.code==='mollie-route-unavailable');
+   assert.equal(await invoicePaymentUrl(sql,{sourceKind:source.sourceKind,sourceId:source.sourceId},source.invoice),undefined);
+   const response=await donorInvoiceDownload(request(admin.cookie),source.sourceId);assert.equal(response.status,200);assert.deepEqual(Buffer.from(await response.arrayBuffer()),Buffer.from(source.archived));
+   assert.equal(mail.length,before);assert.equal(providerGets,gets);await assertArchive(source);
+  }finally{stream.enabled=true;await saveConfiguration();}
+  assert.equal((await send(source,input(source,'retry',result.delivery.id))).delivery.id,result.delivery.id);await deliverInvoiceMail(result.delivery.id);assert.equal(mail.length,before+1);
+ });
+ await t.test('paid invoices block requests and provider-confirmed payment cancels queued mail without changing the archive',async()=>{
+  const source=await donor(),result=await send(source),[attempt]=await sql`select provider_id from cms_mollie_payment_attempts where source_id=${source.sourceId}`;
+  provider.get(attempt.provider_id)!.status='paid';const before=mail.length;
+  await assert.rejects(deliverInvoiceMail(result.delivery.id),(error:any)=>error.code==='invoice-mail-status');
+  assert.equal(mail.length,before);assert.equal((await sql`select status from cms_invoice_mail_deliveries where id=${result.delivery.id}`)[0].status,'cancelled');
+  assert.equal((await sql`select data->>'status' as status from cms_sponsor_records where id=${source.sourceId}`)[0].status,'paid');
+  const gets=providerGets;await assert.rejects(send(source),(error:any)=>error.code==='invoice-mail-status');assert.equal(providerGets,gets);await assertArchive(source);
+ });
+});

@@ -87,7 +87,7 @@ test('document mail: normal send actions queue atomically, failure, current reci
   await sql`update cms_sponsor_deliveries set status='queued',delivered_at=null where id=${deliveryId}`;await deliverSponsorDocumentMail(deliveryId);assert.equal((await sql`select status from cms_sponsor_deliveries where id=${deliveryId}`)[0].status,'cancelled');
  });
 });
-test('business document notification freezes the registered contact without granting an account or signing access',async t=>{
+test('business document notification freezes the contact and grants only scoped agreement signing without an account',async t=>{
  const staff=await fixture('sponsorcommissie'),admin=await fixture('admin'),unlinked=await fixture('sponsor'),companyId=crypto.randomUUID();
  const ownedCompanies=[companyId];
  const details={...business,contactEmail:unlinked.email,invoiceEmail:'invoice-'+crypto.randomUUID()+'@example.invalid'};
@@ -156,7 +156,7 @@ test('business document notification freezes the registered contact without gran
    assert.equal((await sql`select id from cms_sponsor_records where id=${id}`).length,0);assert.equal(requests.length,2);
   });
   await t.test('a fresh agreement notification reaches the local provider using the original business intent without a PDF or portal grant',async()=>{
-   await command('sendSponsorDocumentEmail',[agreementId,'agreement']);await deliverSponsorDocumentMail(agreementDelivery);assert.equal(requests.length,3);assert.equal(requests[2].body.subject,'Je sponsorovereenkomst staat klaar voor ondertekening');assert.match(requests[2].body.text,/persoonlijke toegang.*regelen/);assert.ok(!requests[2].body.html.includes('Sponsorportaal openen'));assert.equal(requests[2].body.attachments,undefined);
+   await command('sendSponsorDocumentEmail',[agreementId,'agreement']);await deliverSponsorDocumentMail(agreementDelivery);assert.equal(requests.length,3);assert.equal(requests[2].body.subject,'Je sponsorovereenkomst staat klaar voor ondertekening');assert.match(requests[2].body.text,/Inloggen in het portaal is niet nodig/);assert.match(requests[2].body.html,/Overeenkomst bekijken en ondertekenen/);assert.match(requests[2].body.text,/sponsorovereenkomst\/ondertekenen#code=/);assert.ok(!requests[2].body.html.includes('Sponsorportaal openen'));assert.equal(requests[2].body.attachments,undefined);
    const mail=(await read()).state.sponsorship!.documentMails!.find(row=>row.referenceId===agreementId&&row.phase==='agreement')!;assert.equal(mail.accepted,1);assert.equal(mail.recipients,2);assert.equal(mail.status,'queued');assert.ok(mail.acceptedAt);await deliverSponsorDocumentMail(agreementDelivery);assert.equal(requests.length,3);
   });
   await t.test('a company address with no auth account receives both ordinary notifications without creating an account or membership',async()=>{

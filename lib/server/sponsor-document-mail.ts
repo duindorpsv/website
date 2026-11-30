@@ -9,6 +9,7 @@ import {workspaceLocks,requireWrite,requireActiveSponsor} from './sponsor-access
 import {sponsorMail} from './sponsor-mail';
 import {getObject} from './storage';
 import {env} from './env';
+import {prepareSponsorSigningLink,sponsorSigningMailInstruction,sponsorSigningMailLink} from './sponsor-signing-links';
 export type DocumentMailPhase='proposal'|'agreement'|'signed';
 const kinds={proposal:'proposals',agreement:'agreements',signed:'agreements'} as const;
 const binaryHash=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
@@ -73,7 +74,22 @@ export async function readSponsorDocumentMails(tx:any,sponsorIds:string[]):Promi
 /** Lock prevents membership/document changes while the authorized send is in flight. */
 export async function deliverSponsorDocumentMail(deliveryId:string){
  const sql=sqlClient();
- try{await sql.begin(async tx=>{
+ try{
+  // Persist the capability before a provider failure could roll back the send transaction.
+  await sql.begin(async tx=>{
+   await workspaceLocks(tx);const [delivery]=await tx`select * from cms_sponsor_deliveries where id=${deliveryId}`;
+   if(!delivery||delivery.kind!=='document-agreement'||['accepted','cancelled'].includes(delivery.status))return;
+   const [job]=await tx`select payload from cms_jobs where kind='sponsor-document-mail' and payload->>'deliveryId'=${deliveryId} order by created_at desc,id desc limit 1`;
+   if(!job?.payload?.actorId)return;
+   let record:any;
+   try{requireWrite(await actorPrincipal(job.payload.actorId,tx),'sponsors','update');record=await documentContext(tx,delivery.reference_id,'agreement');}catch(error){if(error instanceof CmsError&&[401,403,404,422].includes(error.status))return;throw error;}
+   const recipients=await eligibleRecipients(tx,record.sponsor_id),account=recipients.find((row:any)=>row.id===delivery.user_id);
+   const parsed=delivery.user_id===null?businessIntent.safeParse(job.payload.businessRecipient):null,business=parsed?.success&&!recipients.length?await businessRecipient(tx,record,'agreement'):null;
+   const valid=business&&parsed?.success&&isDeepStrictEqual(business,parsed.data)&&businessDeliveryId(record.id,'agreement',business)===deliveryId;
+   if(delivery.sponsor_id!==record.sponsor_id||!account&&!valid)return;
+   await prepareSponsorSigningLink(tx,{agreementId:record.id,sponsorId:record.sponsor_id,documentHash:record.data.documentHash,documentVersion:record.data.version,recipient:valid?business!.email:account.email.toLowerCase(),userId:delivery.user_id,sourceKind:'document-agreement',deliveryId,createdBy:job.payload.actorId});
+  });
+  await sql.begin(async tx=>{
   await workspaceLocks(tx);
   const [delivery]=await tx`select * from cms_sponsor_deliveries where id=${deliveryId}`;
   if(!delivery||['accepted','cancelled'].includes(delivery.status))return;
@@ -97,8 +113,11 @@ export async function deliverSponsorDocumentMail(deliveryId:string){
    attachments=[{filename:'Duindorp-SV-Overeenkomst-'+record.data.number.replace(/[^a-zA-Z0-9._-]/g,'-')+'.pdf',content:Buffer.from(bytes).toString('base64')}];
   }
   const subject=phase==='proposal'?'Je sponsorvoorstel bij Duindorp SV':phase==='agreement'?'Je sponsorovereenkomst staat klaar voor ondertekening':'Je ondertekende sponsorovereenkomst bij Duindorp SV';
-  const text=validBusiness?(phase==='proposal'?'Er staat een sponsorvoorstel voor je bedrijf klaar.':'Je sponsorovereenkomst '+record.data.number+' staat klaar.')+' Neem contact op met de sponsorcommissie om persoonlijke toegang voor een tekenbevoegde contactpersoon te regelen. Die kan het document daarna bekijken en '+(phase==='proposal'?'accepteren.':'ondertekenen.'):phase==='proposal'?'Er staat een sponsorvoorstel voor je klaar. Bekijk de vastgelegde afspraken en accepteer het voorstel in je persoonlijke sponsorportaal.':phase==='agreement'?'Je sponsorovereenkomst '+record.data.number+' staat klaar. Bekijk de vastgelegde afspraken en onderteken met je persoonlijke e-mailcode in het sponsorportaal.':'Je sponsorovereenkomst '+record.data.number+' is door beide partijen ondertekend. De definitieve, gearchiveerde PDF vind je in de bijlage en in je persoonlijke sponsorportaal.';
-  const receipts=await sponsorMail(validBusiness?business!.email:account.email,subject,text,'sponsor-document-'+deliveryId,validBusiness?undefined:{label:'Sponsorportaal openen',href:env().APP_BASE_URL.replace(/\/$/,'')+'/sponsorportaal'},attachments);
+  const [signingLink]=phase==='agreement'?await tx`select * from cms_sponsor_signing_links where source_kind='document-agreement' and delivery_id=${deliveryId}`:[];
+  if(phase==='agreement'&&(!signingLink||signingLink.revoked_at||signingLink.consumed_at||new Date(signingLink.expires_at).getTime()<=Date.now()))throw new CmsError('signing-link-invalid','Maak een nieuwe verzending voor een geldige ondertekenlink.',409);
+  const text=phase==='agreement'?'Je sponsorovereenkomst '+record.data.number+' staat klaar. '+sponsorSigningMailInstruction(signingLink):validBusiness?'Er staat een sponsorvoorstel voor je bedrijf klaar. Neem contact op met de sponsorcommissie om persoonlijke toegang voor een tekenbevoegde contactpersoon te regelen. Die kan het document daarna bekijken en accepteren.':phase==='proposal'?'Er staat een sponsorvoorstel voor je klaar. Bekijk de vastgelegde afspraken en accepteer het voorstel in je persoonlijke sponsorportaal.':'Je sponsorovereenkomst '+record.data.number+' is door beide partijen ondertekend. De definitieve, gearchiveerde PDF vind je in de bijlage en in je persoonlijke sponsorportaal.';
+  const link=phase==='agreement'?sponsorSigningMailLink(signingLink):validBusiness?undefined:{label:'Sponsorportaal openen',href:env().APP_BASE_URL.replace(/\/$/,'')+'/sponsorportaal'};
+  const receipts=await sponsorMail(validBusiness?business!.email:account.email,subject,text,'sponsor-document-'+deliveryId,link,attachments);
   await tx`update cms_sponsor_deliveries set status='accepted',delivered_at=now() where id=${deliveryId}`;
   await tx`update cms_domain_revision set version=version+1 where id=true`;
   await tx`insert into cms_audit(id,actor_id,action,record_id,request_id,metadata) values (${crypto.randomUUID()},null,'sponsor-document-mail-accepted',null,${deliveryId},${tx.json({referenceId:record.id,phase,providerAccepted:true,receiptCount:receipts.length,providerIds:receipts})})`;

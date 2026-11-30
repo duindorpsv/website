@@ -4,14 +4,18 @@ import type {DonorInvoice} from '../cms/sponsorship-types';
 import {calculateSponsorTotals,money} from '../cms/sponsorship';
 import {CmsError} from './errors';
 import {sorted} from './sponsor-store';
+import {validatedInvoicePaymentUrl} from '../cms/invoice-payment-link';
 /** Only the issued financial identity enters the sealed document. */
 export function donorInvoiceSnapshot(invoice:DonorInvoice){
  const {id,donorId,contributionId,number,issueDate,dueDate,issuer,recipient,lines,totals,totalCents,createdAt}=invoice;
  return {id,donorId,contributionId,number,issueDate,dueDate,issuer,recipient,lines,totals,totalCents,createdAt};
 }
-export async function buildDonorInvoicePdf(invoice:DonorInvoice){
+export type DonorInvoicePdfOptions={paymentUrl?:string};
+/** A payment link is a delivery-time addition; it never changes the issued snapshot. */
+export async function buildDonorInvoicePdf(invoice:DonorInvoice,options:DonorInvoicePdfOptions={}){
  const calculated=calculateSponsorTotals(invoice.lines);
  if(JSON.stringify(sorted(calculated))!==JSON.stringify(sorted(invoice.totals))||calculated.totalCents!==invoice.totalCents||invoice.totalCents<=0||!invoice.issuer)throw new CmsError('invoice-integrity','De vastgelegde factuurbedragen of afzender kloppen niet.',409);
+ const paymentUrl=invoice.status==='open'?validatedInvoicePaymentUrl(options.paymentUrl):undefined;
  const [logo,body,bold,brush]=await Promise.all(['assets/logo.png','fonts/club-font-4.ttf','fonts/club-font-7.ttf','fonts/club-font-9.ttf'].map(file=>readFile(join(process.cwd(),'public',file))));
  const {jsPDF}=await import('jspdf'),doc=new jsPDF({unit:'mm',format:'a4',compress:true,putOnlyUsedFonts:true});
  for(const [style,file,bytes] of [['normal','donor-body.ttf',body],['bold','donor-bold.ttf',bold]] as const){doc.addFileToVFS(file,bytes.toString('base64'));doc.addFont(file,'ClubBody',style);}
@@ -45,7 +49,9 @@ export async function buildDonorInvoicePdf(invoice:DonorInvoice){
  y+=5;doc.setTextColor(...ink);
  const total=(label:string,value:number,strong=false)=>{room(12);font(strong?14:10,strong);const color=strong?blue:ink;doc.setTextColor(color[0],color[1],color[2]);doc.text(label,left+2,y);doc.text(money(value),right-2,y,{align:'right'});y+=strong?12:9;};
  total('Totaal exclusief btw',invoice.totals.netCents);for(const group of invoice.totals.taxGroups)total(group.taxRate==='exempt'?'Vrijgesteld van btw':'Btw '+group.taxRate+'%',group.taxCents);total('Totaal',invoice.totalCents,true);
- doc.setTextColor(...ink);add('Vermeld '+invoice.number+' bij de betaling.');y+=12;room(35);doc.setDrawColor(220,227,238);doc.line(left,y,right,y);y+=8;
+ doc.setTextColor(...ink);add('Vermeld '+invoice.number+' bij de betaling.');
+ if(paymentUrl){room(12);font(10,true);doc.setTextColor(...blue);const label='Betaal deze factuur via Mollie',linkWidth=doc.textWithLink(label,left,y,{url:paymentUrl});doc.setDrawColor(...blue);doc.setLineWidth(.2);doc.line(left,y+.8,left+linkWidth,y+.8);y+=10;doc.setTextColor(...ink);}
+ y+=12;room(35);doc.setDrawColor(220,227,238);doc.line(left,y,right,y);y+=8;
  add(invoice.issuer.legalName,9,true);add([invoice.issuer.address,invoice.issuer.companyNumber?'KvK '+invoice.issuer.companyNumber:'',invoice.issuer.email].filter(Boolean).join('\n'),8.5);doc.setTextColor(...blue);add('ONZE CLUB. ONZE TROTS.',9,true);
  const count=doc.getNumberOfPages();for(let page=1;page<=count;page++){doc.setPage(page);doc.setDrawColor(215,225,235);doc.line(18,279,192,279);doc.setFont('ClubBody','normal');doc.setFontSize(8);doc.text(invoice.number+' · Duindorp SV',18,286);doc.text(page+' / '+count,192,286,{align:'right'});}
  doc.setProperties({title:'Donateursfactuur '+invoice.number,author:invoice.issuer.legalName,creator:'Duindorp SV'});return new Uint8Array(doc.output('arraybuffer'));

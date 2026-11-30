@@ -5,6 +5,7 @@ import {deliverSponsorReminder} from './sponsor-reminders';
 import {deliverSponsorDocumentMail,markSponsorDocumentMailExhausted} from './sponsor-document-mail';
 import {archiveSponsorAgreement} from './sponsor-files';
 import {deliverDonorInvoice} from './donor-invoices';
+import {deliverInvoiceMail} from './invoice-mail';
 import {processMollieWebhook} from './mollie-payments';
 import {cleanSponsorLogoUploads} from './sponsor-logos';
 import {processArchiveMedia,cleanArchiveUploads} from './archive-uploads';
@@ -51,6 +52,7 @@ export async function runOnce(workerId = crypto.randomUUID(),progress:WorkerProg
         else if(job.kind==='sponsor-document-mail')await deliverSponsorDocumentMail(job.payload.deliveryId);
         else if(job.kind==='sponsor-final-pdf')await archiveSponsorAgreement(job.payload.agreementId,job.payload.actorId);
         else if(job.kind==='donor-invoice-mail')await deliverDonorInvoice(job.payload.invoiceId,job.payload.actorId,`<${job.operation_id}@duindorp.invalid>`);
+        else if(job.kind==='invoice-mail')await deliverInvoiceMail(job.payload.deliveryId);
         else if(job.kind==='mollie-payment-verify')await processMollieWebhook(job.payload.providerId);
         else if(job.kind==='archive-media')await processArchiveMedia(job.payload.id);
         else if(job.kind==='newsletter-dispatch')await dispatchNewsletter(job.payload,job.id,workerId);
