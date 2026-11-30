@@ -7,9 +7,11 @@ import {sqlClient,closeDb} from '../../db';
 import {getAuth,deliverEmailCode} from '../../lib/server/auth';
 import {archiveDonorInvoice,donorInvoiceDownload} from '../../lib/server/donor-invoices';
 import {getObject} from '../../lib/server/storage';
-import {requestInvoiceMail,deliverInvoiceMail,invoicePaymentUrl,type InvoiceMailRuntime} from '../../lib/server/invoice-mail';
+import {requestInvoiceMail,deliverInvoiceMail,invoicePaymentUrl,enrichInvoiceMailStatuses,type InvoiceMailRuntime} from '../../lib/server/invoice-mail';
 import {createInvoicePayment} from '../../lib/server/mollie-payments';
 import {workspaceCommands} from '../../lib/server/sponsor-commands';
+import {workspaceRead} from '../../lib/server/sponsor-workspace';
+import {resendWebhookFixture} from '../helpers/resend-webhook';
 import {resolveMollieCredential} from '../../lib/server/mollie-provider';
 import {calculateSponsorTotals} from '../../lib/cms/sponsorship';
 import {createMollieSettings as newMollieSettings} from '../../lib/cms/mollie';
@@ -40,6 +42,7 @@ async function actor(role:string){
 }
 
 test('invoice mail freezes the Mollie request and PDF, retries safely and permits intentional resends',{timeout:120000},async t=>{
+ const webhookEvent=await resendWebhookFixture(t,sql);
  const originalFetch=globalThis.fetch,secrets=['MOLLIE_LIVE_TOKEN','MOLLIE_LIVE_BINDING'] as const,previous=Object.fromEntries(secrets.map(key=>[key,process.env[key]])),[oldConfig]=await sql`select * from cms_records where id='site-mollie'`;
  const sources:Source[]=[],deliveries:string[]=[],createdBodies=new Map<string,string>(),provider=new Map<string,{body:any;status:string}>(),mail:{body:string;key:string}[]=[];
  let rejectMail=false,createCalls=0,providerGets=0;
@@ -141,8 +144,16 @@ test('invoice mail freezes the Mollie request and PDF, retries safely and permit
   const resent=await send(first);assert.notEqual(resent.delivery.id,id);const [newRow]=await sql`select * from cms_invoice_mail_deliveries where id=${resent.delivery.id}`,newFrozen=JSON.parse(newRow.snapshot_bytes);
   assert.equal(newFrozen.financialHash,frozen.financialHash);assert.equal(newFrozen.attemptId,frozen.attemptId);assert.equal(newFrozen.paymentUrl,frozen.paymentUrl);assert.notEqual(newFrozen.message.messageId,frozen.message.messageId);
   await deliverInvoiceMail(resent.delivery.id);assert.notEqual(mail.at(-1)!.key,mail.at(-2)!.key);
+  const [firstReceipt]=await sql`select metadata->'providerIds'->>0 as provider_id from cms_audit where action='invoice-mail-accepted' and request_id=${id} order by created_at desc limit 1`,[latestReceipt]=await sql`select metadata->'providerIds'->>0 as provider_id from cms_audit where action='invoice-mail-accepted' and request_id=${resent.delivery.id} order by created_at desc limit 1`;
+  const [canonicalBefore]=await sql`select data,version from cms_sponsor_records where id=${first.sourceId}`,deliveryBefore=await sql`select * from cms_invoice_mail_deliveries where source_id=${first.sourceId} order by id`;
+  await webhookEvent('email.bounced',firstReceipt.provider_id,frozen.message.messageId);
+  await webhookEvent('email.clicked',latestReceipt.provider_id,newFrozen.message.messageId);
   assert.equal((await send(first,intent)).delivery.id,id,'Replaying the original operation still returns its original receipt after a later resend');
-  const summary=await GET(request(admin.cookie,undefined,undefined,'?'+new URLSearchParams({sourceKind:first.sourceKind,sourceId:first.sourceId})));assert.equal(summary.status,200);assert.equal(summary.headers.get('cache-control'),'private, no-store');assert.ok(!JSON.stringify(await summary.json()).includes('snapshot_bytes'));
+  const summary=await GET(request(admin.cookie,undefined,undefined,'?'+new URLSearchParams({sourceKind:first.sourceKind,sourceId:first.sourceId})));assert.equal(summary.status,200);assert.equal(summary.headers.get('cache-control'),'private, no-store');const detail=await summary.json();assert.ok(!JSON.stringify(detail).includes('snapshot_bytes'));assert.equal(detail.deliveries.find((row:any)=>row.id===id).webhook.status,'bounced');assert.equal(detail.deliveries.find((row:any)=>row.id===resent.delivery.id).webhook.status,'clicked');
+  const overview=await workspaceRead(new Request(new URL('/api/cms/sponsor-workspace?mode=donors',base),{headers:{cookie:admin.cookie}})),view=overview.state.sponsorship!.donors!.invoices.find(invoice=>invoice.id===first.sourceId)!;
+  assert.equal(view.mailDelivery?.status,'accepted');assert.equal(view.mailDelivery?.webhook?.status,'clicked','Overview follows the latest intentional mailing rather than an older bounced delivery');
+  const wrongKind=structuredClone(first.invoice);await enrichInvoiceMailStatuses(sql,[wrongKind],'sponsors');assert.equal(wrongKind.mailDelivery,undefined);
+  assert.deepEqual((await sql`select data,version from cms_sponsor_records where id=${first.sourceId}`)[0],canonicalBefore);assert.deepEqual(await sql`select * from cms_invoice_mail_deliveries where source_id=${first.sourceId} order by id`,deliveryBefore);
   await assertArchive(first);
  });
  await t.test('concurrent replay of one operation renews an expired payment once and queues one mail',async()=>{
@@ -157,6 +168,14 @@ test('invoice mail freezes the Mollie request and PDF, retries safely and permit
   const source=await sponsor(),result=await send(source),[row]=await sql`select snapshot_bytes from cms_invoice_mail_deliveries where id=${result.delivery.id}`,frozen=JSON.parse(row.snapshot_bytes);
   assert.equal(frozen.message.to[0],'administratie@example.invalid');assert.ok(Buffer.from(frozen.message.attachments[0].content,'base64').toString('latin1').includes('/URI ('+frozen.paymentUrl+')'));
   const before=mail.length;await deliverInvoiceMail(result.delivery.id);assert.equal(mail.length,before+1);
+  const [receipt]=await sql`select metadata->'providerIds'->>0 as provider_id from cms_audit where action='invoice-mail-accepted' and request_id=${result.delivery.id} order by created_at desc limit 1`;
+  await webhookEvent('email.delivered',receipt.provider_id,frozen.message.messageId);
+  const overview=await workspaceRead(new Request(new URL('/api/cms/sponsor-workspace?mode=sponsorship',base),{headers:{cookie:admin.cookie}}));assert.equal(overview.state.sponsorship!.invoices.find(invoice=>invoice.id===source.sourceId)?.mailDelivery?.webhook?.status,'delivered');
+  const financialView=overview.state.sponsorship!.invoices.find(invoice=>invoice.id===source.sourceId)!;
+  assert.ok(financialView.payment?.providerId);assert.equal(financialView.payment?.checkoutUrl,frozen.paymentUrl);
+  const readerRole='invoice-webhook-reader-'+randomUUID();await sql`insert into cms_roles(id,name,team_scoped) values (${readerRole},'Fictieve alleen-lezen sponsorrol',false)`;await sql`insert into cms_grants(role_id,module,action) values (${readerRole},'sponsors','read')`;
+  const reader=await actor(readerRole),readOnly=await workspaceRead(new Request(new URL('/api/cms/sponsor-workspace?mode=sponsorship',base),{headers:{cookie:reader.cookie}})),readOnlyView=readOnly.state.sponsorship!.invoices.find(invoice=>invoice.id===source.sourceId)!;
+  assert.equal(readOnlyView.payment?.status,financialView.payment?.status);assert.equal(readOnlyView.payment?.providerId,null);assert.equal(readOnlyView.payment?.checkoutUrl,null);assert.equal(readOnlyView.mailDelivery?.webhook?.status,'delivered');
   assert.equal((await sql`select data->>'status' as status from cms_sponsor_records where id=${source.sourceId}`)[0].status,'open');
  });
  await t.test('the legacy single donor-mail command uses the same delivery service and original operation',async()=>{

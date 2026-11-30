@@ -15,6 +15,16 @@ Bij een openstaande factuur kan de bevoegde gebruiker daarna een betaallink make
 
 De geheime sleutels staan in de afzonderlijke, met RLS afgeschermde tabel `cms_mollie_credentials`. AES-256-GCM beschermt de inhoud en koppelt de versleuteling aan modus, binding en gemaskeerde verwijzing. De sleutel voor deze versleuteling wordt met een eigen domein afgeleid uit de bestaande serverconfiguratie `SUPABASE_SECRET_KEY`. Bij rotatie van die serverconfiguratie moet de opgeslagen Mollie-toegang opnieuw worden versleuteld of opnieuw worden ingevoerd; bewaar de oude configuratie totdat lopende betaalpogingen zijn verwerkt. Sleutels en ciphertext verschijnen niet in CMS-projecties, revisies of audits.
 
+## Webhook en zichtbare betaalstatus
+
+De backoffice toont onder **Instellingen → Webhooks** de vaste ontvanger `/api/sponsorship/payments/webhook`. De applicatie geeft deze URL automatisch als `webhookUrl` mee bij elke nieuwe Mollie-betaling. Voor deze klassieke betaalmeldingen is geen aparte webhooksecret of accountbrede abonnementregistratie nodig. De bestaande betaalactivatie en scheiding tussen test/live blijven leidend. De URL is afkomstig uit de vertrouwde siteconfiguratie en kan niet door een browser worden omgeleid.
+
+Een ontvangen callback bevat alleen een betaal-ID en bewijst geen betaalstatus. Alleen bekende betaalpogingen krijgen een coalesced verificatietaak; het ontvangstmoment staat in deze taak. De ontvanger schrijft niet naar de financieel vergrendelde betaalrij en wacht niet op een Mollie-netwerkaanvraag. De worker haalt de betaling onafhankelijk op met de oorspronkelijke credentialbinding en controleert profiel, modus, bedrag en referenties voordat hij de status of factuur bijwerkt.
+
+Facturen en de betaalstatus tonen afzonderlijk **webhook ontvangen** en **door Mollie gecontroleerd**, plus de laatst gecontroleerde providerstatus en een eventuele controlefout. Bestaande betalingen hebben deze tijdstempels pas na een nieuwe melding of controle; de migratie verzint geen historisch bewijs. Een testbetaling boekt nooit een livefactuur af. Een terugbetaling of chargeback houdt de financiële controle zichtbaar. Samenvattingen en batchprojecties zijn beperkt tot de toegestane financiële bron en geselecteerde omgeving; sleutels, bevroren verzoeken en ruwe providerpayloads worden niet teruggestuurd.
+
+Deze flow gebruikt de stabiele klassieke [Mollie-webhooks](https://docs.mollie.com/reference/webhooks) en het officiële [`webhookUrl`-veld bij betalingsaanmaak](https://docs.mollie.com/reference/create-payment), gecontroleerd op 30 november 2026.
+
 ## Geavanceerde servertoegang
 
 De optionele serverkoppeling en saldoregistratie staan ingeklapt onder **Geavanceerde serverkoppeling en saldi**. Deze toegang gebruikt uitsluitend de vaste namen `MOLLIE_TEST_TOKEN` en `MOLLIE_LIVE_TOKEN`. Elke naam vereist de overeenkomstige serverconfiguratie `MOLLIE_TEST_BINDING` of `MOLLIE_LIVE_BINDING`. De metadata is een JSON-object met:

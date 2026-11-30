@@ -13,6 +13,7 @@ import {env} from './env';
 import {getObject,putObject,deleteObject} from './storage';
 import {sponsorMail} from './sponsor-mail';
 import {conceptSourceFromRow as sourceFromRow,conceptDeliveryProjection as projection,sponsorConceptRows} from './sponsor-concept-records';
+import {enrichResendDeliveries} from './resend-status';
 const binaryHash=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
 const inputSchema=z.discriminatedUnion('action',[
  z.object({action:z.literal('create'),operationId:z.string().uuid(),expectedHash:z.string().regex(/^[a-f0-9]{64}$/),recipient:z.string().trim().toLowerCase().email().max(254),subject:z.string().trim().min(1).max(180).refine(s=>!/[\r\n]/.test(s)),message:z.string().trim().min(1).max(5000)}).strict(),
@@ -27,7 +28,7 @@ export async function readSponsorConcepts(request:Request,proposalId:string){con
  const rows=await sponsorConceptRows(tx,tx`c.proposal_id=${proposalId}`);
  let source:SponsorConceptSource|null=null,error='';try{source=getSponsorConceptSource((await readDomainStore(tx,p)).state,p.id,proposalId,(rows[0]?.version||0)+1);}catch(reason){error=reason instanceof Error?reason.message:'Dit concept is niet beschikbaar.';}
  const fontUrl=new URL('/fonts/club-font-9.ttf',env().APP_BASE_URL).href;
- return {source,error,html:source?getSponsorConceptHtml(source,fontUrl):'',deliveries:rows.map(projection)};
+ return {source,error,html:source?getSponsorConceptHtml(source,fontUrl):'',deliveries:await enrichResendDeliveries<SponsorConceptDelivery>(tx,rows.map(projection),'sponsor-concept-')};
 });}
 /** Intent, immutable document and outbox commit together; source stays a draft. */
 export async function requestSponsorConcept(request:Request,proposalId:string,value:unknown){

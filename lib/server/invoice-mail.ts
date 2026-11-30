@@ -16,6 +16,8 @@ import {sourceStream} from './mollie-payment-core';
 import {sendMail} from './mail';
 import {env} from './env';
 import {CmsError} from './errors';
+import {readResendStatuses} from './resend-status';
+import type {SponsorInvoice,DonorInvoice} from '../cms/sponsorship-types';
 
 const hash=(value:string|Uint8Array)=>createHash('sha256').update(value).digest('hex');
 const identity=z.object({sourceKind:z.enum(['sponsors','donors']),sourceId:z.string().min(1).max(160)}).strict();
@@ -89,10 +91,24 @@ export async function readInvoiceMail(request:Request){
  const input=identity.parse(Object.fromEntries(new URL(request.url).searchParams)),actor=await workspaceActor(request.headers);
  const result=await sqlClient().begin(async tx=>{
   const context=await invoiceContext(tx,await freshActor(tx,actor),input);
-  const rows=await tx`select * from cms_invoice_mail_deliveries where source_kind=${input.sourceKind} and source_id=${input.sourceId} order by created_at desc,id desc limit 25`;
-  return {invoice:{number:context.invoice.number,status:context.invoice.status,totalCents:context.invoice.totalCents,recipient:context.recipient},deliveries:rows.map(projection)};
+  const rows=await tx`select d.*,(select a.metadata->'providerIds'->>0 from cms_audit a where a.action='invoice-mail-accepted' and a.request_id=d.id::text order by a.created_at desc limit 1) as provider_id from cms_invoice_mail_deliveries d where d.source_kind=${input.sourceKind} and d.source_id=${input.sourceId} order by d.created_at desc,d.id desc limit 25`;
+  const statuses=await readResendStatuses(tx,rows.map(row=>({key:row.id,messageId:frozen(row).message.messageId,providerId:row.provider_id})));
+  return {invoice:{number:context.invoice.number,status:context.invoice.status,totalCents:context.invoice.totalCents,recipient:context.recipient},deliveries:rows.map(row=>({...projection(row),...(statuses.has(row.id)?{webhook:statuses.get(row.id)}:{})}))};
  });
  return {ok:true,...result,payment:await readInvoicePayment(request)};
+}
+/** Read-side overview projection. The caller supplies only already-authorized invoices. */
+export async function enrichInvoiceMailStatuses(tx:any,invoices:(SponsorInvoice|DonorInvoice)[],sourceKind:Identity['sourceKind']){
+ if(!invoices.length)return;
+ // Select only the latest intentional mailing and its correlation metadata, not
+ // the complete frozen PDF/message payload for every row in the invoice table.
+ const rows=await tx`select distinct on (d.source_id) d.id,d.source_id,d.status,d.created_at,d.snapshot_bytes::jsonb->'message'->>'messageId' as message_id,d.snapshot_bytes::jsonb->'message'->'to'->>0 as recipient,(select a.metadata->'providerIds'->>0 from cms_audit a where a.action='invoice-mail-accepted' and a.request_id=d.id::text order by a.created_at desc limit 1) as provider_id from cms_invoice_mail_deliveries d where d.source_kind=${sourceKind} and d.source_id in ${tx(invoices.map(invoice=>invoice.id))} order by d.source_id,d.created_at desc,d.id desc`;
+ for(const row of rows)if(row.message_id!=='invoice-mail-'+row.id)throw new CmsError('invoice-mail-integrity','De vastgelegde factuurmail kon niet worden gecontroleerd.',409);
+ const statuses=await readResendStatuses(tx,rows.map((row:any)=>({key:row.id,messageId:row.message_id,providerId:row.provider_id}))),byInvoice=new Map(rows.map((row:any)=>[row.source_id,row]));
+ for(const invoice of invoices){
+  const row=byInvoice.get(invoice.id) as any;if(!row)continue;
+  Object.assign(invoice,{mailDelivery:{status:row.status,recipient:z.string().email().max(254).parse(row.recipient),createdAt:new Date(row.created_at).toISOString(),...(statuses.has(row.id)?{webhook:statuses.get(row.id)}:{})}});
+ }
 }
 export type InvoiceMailRuntime={readPayment:typeof readInvoicePayment;createPayment:typeof createInvoicePayment;refreshPayment:typeof refreshInvoicePayment};
 /** One new operation means one intentional mailing; retries retain its bytes and key. */

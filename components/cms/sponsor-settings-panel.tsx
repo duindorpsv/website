@@ -4,7 +4,7 @@ import {useEffect,useState} from 'react';
 import {Dialog} from 'radix-ui';
 import {useDialogFocusReturn} from './dialog-focus';
 import {Pagination,usePagination} from './pagination';
-import {CalendarDays,Plus,Save,ShieldCheck,X} from 'lucide-react';
+import {CalendarDays,ExternalLink,Mail,Plus,Save,ShieldCheck,X} from 'lucide-react';
 import {useCMS} from './sponsor-workspace-provider';
 import {readSponsorship,saveSponsorSettings,saveSponsorEvent,recordSponsorManualPayment,money} from '@/lib/cms/sponsorship';
 import {uid} from '@/lib/cms/model';
@@ -46,7 +46,7 @@ export function SponsorSettingsPanel(){
   },'Sponsorbijeenkomst opgeslagen.');
   if(ok)setEvent(null);else setError('De bijeenkomst is niet opgeslagen. Controleer de melding en probeer opnieuw.');
  }
- return <div className="sb-settings-panel"><MollieStreamSummary streamCode="sponsors"/>
+ return <div className="sb-settings-panel"><MollieStreamSummary streamCode="sponsors"/><div className="mss-summary"><div className="mss-heading"><Mail size={18}/><strong>Resend &amp; Mollie · terugmeldingen</strong></div><p>Bezorgmeldingen staan bij de concepten, overeenkomsten en factuurmails. Betaalmeldingen van Mollie staan bij de betreffende factuur en in het dossier.</p><a className="cms-button" href="/beheer?koppeling=webhooks#instellingen">Webhookinstellingen openen <ExternalLink size={13}/></a><small>Een beheerder met clubinstellingen kan de Resend-webhook koppelen. Mollie meldt betaalwijzigingen automatisch per betaallink.</small></div>
   <div className="sb-section-head"><div><h3>Een vaste basis voor iedere samenwerking.</h3><p>Standaardvoorwaarden, communicatie en clubmomenten voor sponsoren.</p></div></div>
   <form className="sb-stack" aria-label="Instellingen sponsoring" onSubmit={event=>{event.preventDefault();saveSettings();}}>
    <fieldset disabled={!allowed||saving} className="sb-settings-fields">

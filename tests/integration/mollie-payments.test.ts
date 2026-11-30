@@ -15,7 +15,9 @@ import {calculateSponsorTotals} from '../../lib/cms/sponsorship';
 import {donorInvoiceSchema} from '../../lib/cms/sponsorship-schema';
 import {GET as paymentStatus,POST as paymentAction} from '../../app/api/sponsorship/payments/route';
 import {POST as paymentWebhook} from '../../app/api/sponsorship/payments/webhook/route';
+import {GET as workspaceStatus} from '../../app/api/cms/sponsor-workspace/route';
 import {workspaceLocks} from '../../lib/server/sponsor-access';
+import {readMollieWebhookSummary,readMollieInvoiceStatuses} from '../../lib/server/mollie-webhook-status';
 assertLocalSupabaseTests();
 const sql=postgres(process.env.MIGRATION_DATABASE_URL||process.env.DATABASE_URL!,databaseOptions(1));after(async()=>{await sql.end();await closeDb();});
 const hash=(value:string)=>createHash('sha256').update(value).digest('hex');
@@ -47,26 +49,36 @@ test('Mollie durable attempts: immutable snapshots, verified webhook settlement 
   await assert.rejects(sql`update cms_mollie_payment_attempts set snapshot_bytes='{}' where id=${a.id}`);
   await assert.rejects(sql`update cms_mollie_payment_attempts set provider_id='tr_other' where id=${a.id}`);
   await assert.rejects(sql`delete from cms_mollie_payment_attempts where id=${a.id}`);
+  await assert.rejects(sql`update cms_mollie_payment_attempts set provider_status='invented-payment-status' where id=${a.id}`);
   await assert.rejects(sql`insert into cms_mollie_payment_attempts(id,operation_id,actor_id,source_kind,source_id,snapshot_bytes,snapshot_hash) values (${randomUUID()},${randomUUID()}::uuid,${actor.id},'donors',${a.sourceId},${JSON.stringify(a.snapshot)},${hash(JSON.stringify(a.snapshot))})`);
  });
  const provider=(record:typeof a,change:Record<string,unknown>={})=>({id:record.providerId,profileId:record.snapshot.profileId,mode:record.snapshot.mode,amount:{currency:'EUR',value:'10.01'},metadata:record.snapshot.request.metadata,status:'paid',_embedded:{refunds:[],chargebacks:[]},...change});
  let current=provider(a),fetches=0;
  globalThis.fetch=async(url,init)=>{fetches++;assert.match(String(url),/^https:\/\/api.mollie.com\/v2\/payments\/tr_/);assert.match(String(url),/embed=refunds,chargebacks$/);assert.equal(init?.method,undefined);return Response.json(current);};
  await t.test('unknown payload ID has no provider call; duplicate verified fetch settles and audits once',async()=>{
+  const sponsorBefore=await readMollieWebhookSummary(sql,'live','sponsors'),testBefore=await readMollieWebhookSummary(sql,'test','donors');
   await processMollieWebhook('tr_unknown');assert.equal(fetches,0);
   await processMollieWebhook(a.providerId);await processMollieWebhook(a.providerId);
   const [invoice]=await sql`select data from cms_sponsor_records where id=${a.sourceId}`;assert.equal(invoice.data.status,'paid');assert.equal(invoice.data.paymentMethod,'mollie');
   assert.equal((await sql`select id from cms_audit where action='mollie-payment-verified' and metadata->>'attemptId'=${a.id}`).length,1);
+  const [observed]=await sql`select verified_at,provider_status from cms_mollie_payment_attempts where id=${a.id}`;assert.ok(observed.verified_at);assert.equal(observed.provider_status,'paid');
+  const donorSummary=await readMollieWebhookSummary(sql,'live','donors');assert.equal(donorSummary.lastStatus,'paid');assert.ok(donorSummary.lastVerifiedAt);assert.equal(donorSummary.url,new URL('/api/sponsorship/payments/webhook',process.env.APP_BASE_URL!).href);assert.equal(donorSummary.registration,'per-payment');
+  assert.deepEqual(await readMollieWebhookSummary(sql,'live','sponsors'),sponsorBefore);assert.deepEqual(await readMollieWebhookSummary(sql,'test','donors'),testBefore);
+  const visible=await readMollieInvoiceStatuses(sql,'live',{donors:[a.sourceId],sponsors:[]});assert.equal(visible[a.sourceId].providerStatus,'paid');assert.ok(visible[a.sourceId].verifiedAt);
+  assert.deepEqual(await readMollieInvoiceStatuses(sql,'test',{donors:[a.sourceId],sponsors:[]}),{});assert.deepEqual(await readMollieInvoiceStatuses(sql,'live',{donors:[],sponsors:[a.sourceId]}),{});
  });
  await t.test('public callbacks queue known payments without provider calls or workspace locks, coalesce and preserve in-flight hints',async()=>{
   const queued=await fixture(),operationId='mollie-payment-verify-'+queued.id;let external=0;
+  const [revisionBefore]=await sql`select version from cms_domain_revision where id=true`;
   globalThis.fetch=async()=>{external++;throw Error('Public callbacks must not contact an external service');};
   const callback=(id:string,headers:Record<string,string>={})=>paymentWebhook(new Request(new URL('/api/sponsorship/payments/webhook',process.env.APP_BASE_URL!),{method:'POST',headers:{'content-type':'application/x-www-form-urlencoded',...headers},body:new URLSearchParams({id}).toString()}));
   const unknown='tr_unknown'+randomUUID().replaceAll('-','');assert.equal((await callback(unknown)).status,200);
   assert.equal((await sql`select id from cms_jobs where kind='mollie-payment-verify' and payload->>'providerId'=${unknown}`).length,0);
   await sql.begin(async tx=>{await workspaceLocks(tx);assert.equal((await callback(queued.providerId)).status,200,'A callback remains available while financial writes hold the workspace locks');});
+  await sql.begin(async tx=>{await tx`select id from cms_mollie_payment_attempts where id=${queued.id} for update`;let timer:ReturnType<typeof setTimeout>|undefined;try{const response=await Promise.race([callback(queued.providerId),new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(Error('Callback waited for a provider verification row lock')),2000);})]);assert.equal(response.status,200,'Recording callback receipt never locks the financial attempt');}finally{clearTimeout(timer);}});
   assert.equal((await callback(queued.providerId)).status,200);
   let jobs=await sql`select * from cms_jobs where operation_id=${operationId}`;assert.equal(jobs.length,1);assert.equal(jobs[0].status,'pending');
+  assert.ok(Number.isFinite(Date.parse(jobs[0].payload.webhookReceivedAt)));const projected=await readMollieInvoiceStatuses(sql,'live',{donors:[queued.sourceId],sponsors:[]});assert.ok(projected[queued.sourceId].webhookReceivedAt);assert.equal(projected[queued.sourceId].verifiedAt,'');assert.equal(projected[queued.sourceId].providerStatus,'');
   const jobId=jobs[0].id,owner='callback-test-worker';await sql`update cms_jobs set status='processing',lease_owner=${owner},lease_until=now()+interval '60 seconds',attempts=3 where id=${jobId}`;
   assert.equal((await callback(queued.providerId)).status,200);
   jobs=await sql`select * from cms_jobs where id=${jobId}`;assert.equal(jobs[0].status,'pending');assert.equal(jobs[0].lease_owner,null);assert.equal(jobs[0].lease_until,null);assert.equal(jobs[0].attempts,0);
@@ -78,7 +90,7 @@ test('Mollie durable attempts: immutable snapshots, verified webhook settlement 
   const previousProxy=process.env.TRUST_PROXY_IP;process.env.TRUST_PROXY_IP='false';
   try{await sql`update cms_rate_limits set count=120,expires_at=now()+interval '60 seconds' where key=${'mollie:webhook-ip:'+ip}`;assert.equal((await callback('tr_ip'+randomUUID().replaceAll('-',''),{'x-real-ip':'203.0.113.7','user-agent':'changed-agent'})).status,429,'Untrusted headers cannot bypass the shared IP bucket');}
   finally{if(previousProxy===undefined)delete process.env.TRUST_PROXY_IP;else process.env.TRUST_PROXY_IP=previousProxy;await sql`delete from cms_rate_limits where key=${'mollie:webhook-ip:'+ip}`;}
-  assert.equal(external,0);globalThis.fetch=async()=>Response.json(current);
+  assert.equal(external,0);assert.equal((await sql`select version from cms_domain_revision where id=true`)[0].version,revisionBefore.version,'The fast callback never waits on or updates the global workspace revision');globalThis.fetch=async()=>Response.json(current);
  });
  await t.test('payment status is private and source-scoped; explicit verification fetches without creating or duplicating settlement',async()=>{
   globalThis.fetch=originalFetch;const cookie=authCookies(await loginEmail(actor.email));
@@ -86,16 +98,27 @@ test('Mollie durable attempts: immutable snapshots, verified webhook settlement 
   assert.equal((await paymentStatus(statusRequest(''))).status,401);
   const response=await paymentStatus(statusRequest(cookie));assert.equal(response.status,200);assert.equal(response.headers.get('cache-control'),'private, no-store');
   const body=await response.json();assert.equal(body.mode,'live');assert.equal(body.enabled,false);assert.equal(body.attempt.id,a.id);assert.equal(body.attempt.status,'paid');assert.equal(body.attempt.mode,'live');
-  assert.deepEqual(Object.keys(body.attempt).sort(),['checkoutUrl','errorCode','id','mode','providerId','status']);
+  assert.deepEqual(Object.keys(body.attempt).sort(),['checkoutUrl','errorCode','id','mode','providerId','providerStatus','status','verifiedAt','webhookReceivedAt']);assert.ok(body.attempt.verifiedAt);assert.equal(body.attempt.providerStatus,'paid');
   assert.ok(!JSON.stringify(body).includes('synthetic_fixture'));assert.ok(!JSON.stringify(body).includes('snapshot_bytes'));
   assert.equal((await paymentStatus(statusRequest(cookie,'sponsors'))).status,409);
   const {user:portal}=await getAuth().api.createUser({body:{email:'mollie-private-'+randomUUID()+'@example.invalid',name:'Fictieve portaalgebruiker',password:randomUUID()+randomUUID()}});await sql`insert into cms_memberships(user_id,role_id) values (${portal.id},'sponsor')`;
   assert.equal((await paymentStatus(statusRequest(authCookies(await loginEmail(portal.email))))).status,403);
+  const readerRole='mollie-reader-'+randomUUID();await sql`insert into cms_roles(id,name,description,team_scoped) values (${readerRole},'Fictieve betaalstatuslezer','Alleen donateurs lezen',false)`;await sql`insert into cms_grants(role_id,module,action) values (${readerRole},'donors','read')`;
+  const {user:reader}=await getAuth().api.createUser({body:{email:'mollie-reader-'+randomUUID()+'@example.invalid',name:'Fictieve donateurslezer',password:randomUUID()+randomUUID()}});await sql`insert into cms_memberships(user_id,role_id) values (${reader.id},${readerRole})`;
+  const readerCookie=authCookies(await loginEmail(reader.email)),checkoutUrl='https://www.mollie.com/checkout/select-method/'+a.providerId;await sql`update cms_mollie_payment_attempts set checkout_url=${checkoutUrl} where id=${a.id}`;
+  const workspaceRequest=(userCookie:string)=>new Request(new URL('/api/cms/sponsor-workspace?mode=donors',process.env.APP_BASE_URL!),{headers:{cookie:userCookie}});
+  const readerWorkspace=await workspaceStatus(workspaceRequest(readerCookie)),adminWorkspace=await workspaceStatus(workspaceRequest(cookie));assert.equal(readerWorkspace.status,200);assert.equal(adminWorkspace.status,200);
+  const readerState=await readerWorkspace.json(),adminState=await adminWorkspace.json(),readPayment=readerState.state.sponsorship.donors.invoices.find((invoice:any)=>invoice.id===a.sourceId).payment,managedPayment=adminState.state.sponsorship.donors.invoices.find((invoice:any)=>invoice.id===a.sourceId).payment;
+  assert.equal(readPayment.status,'paid');assert.ok(readPayment.verifiedAt);assert.equal(readPayment.checkoutUrl,null);assert.equal(readPayment.providerId,null);assert.equal(managedPayment.checkoutUrl,checkoutUrl);assert.equal(managedPayment.providerId,a.providerId);
+  assert.equal((await paymentStatus(statusRequest(readerCookie))).status,403,'Visible read-only status does not grant the private payment endpoint');
   let calls=0;globalThis.fetch=async(url,init)=>{if(!String(url).startsWith('https://api.mollie.com/'))return originalFetch(url,init);calls++;assert.match(String(url),/\/v2\/payments\//);assert.equal(init?.method,undefined);return Response.json(provider(a));};
   const verifyBody={action:'verify',sourceKind:'donors',sourceId:a.sourceId},verifyRequest=(origin:string)=>new Request(new URL('/api/sponsorship/payments',process.env.APP_BASE_URL!),{method:'POST',headers:{cookie,origin,'content-type':'application/json'},body:JSON.stringify(verifyBody)});
   assert.equal((await paymentAction(verifyRequest('https://example.invalid'))).status,403);assert.equal(calls,0);
   const verified=await paymentAction(verifyRequest(new URL(process.env.APP_BASE_URL!).origin));assert.equal(verified.status,200);assert.equal((await verified.json()).attempt.status,'paid');assert.equal(calls,1);
   assert.equal((await sql`select id from cms_audit where action='mollie-payment-verified' and metadata->>'attemptId'=${a.id}`).length,1);
+  const cancelled=await fixture();await sql`update cms_sponsor_records set data=data||${sql.json({status:'cancelled'})}::jsonb where id=${cancelled.sourceId}`;
+  const cancelledHistory=await paymentStatus(statusRequest(cookie,'donors',cancelled.sourceId));assert.equal(cancelledHistory.status,200);assert.equal((await cancelledHistory.json()).attempt.id,cancelled.id,'Cancelled invoice history remains readable');
+  for(const body of [{operationId:randomUUID(),sourceKind:'donors',sourceId:cancelled.sourceId},{action:'verify',sourceKind:'donors',sourceId:cancelled.sourceId}]){const forbidden=new Request(new URL('/api/sponsorship/payments',process.env.APP_BASE_URL!),{method:'POST',headers:{cookie,origin:new URL(process.env.APP_BASE_URL!).origin,'content-type':'application/json'},body:JSON.stringify(body)});assert.equal((await paymentAction(forbidden)).status,409,'Reading cancelled history never re-enables payment writes');}assert.equal(calls,1);
   const sponsorId=randomUUID(),invoiceId=randomUUID(),attemptId=randomUUID(),operationId=randomUUID(),number='DELETED-'+invoiceId;
   sourceIds.push(invoiceId);
   await sql`insert into cms_sponsor_companies(id,data) values (${sponsorId},${sql.json({id:sponsorId,name:'Fictieve verwijderde relatie',deletedAt:new Date().toISOString(),publicEnabled:false})})`;
@@ -110,7 +133,9 @@ test('Mollie durable attempts: immutable snapshots, verified webhook settlement 
  await t.test('a verified test payment records its outcome while the actual invoice remains open and a live attempt stays possible',async()=>{
   const simulated=await fixture(true,'test');
   globalThis.fetch=async(url)=>{assert.match(String(url),/embed=refunds,chargebacks&testmode=true$/);return Response.json(provider(simulated));};
+  const [revisionBefore]=await sql`select version from cms_domain_revision where id=true`;
   await processMollieWebhook(simulated.providerId);await processMollieWebhook(simulated.providerId);
+  assert.ok(Number((await sql`select version from cms_domain_revision where id=true`)[0].version)>=Number(revisionBefore.version)+2,'Fresh verification evidence refreshes live staff views even when test mode does not settle an invoice');
   const [invoice]=await sql`select data from cms_sponsor_records where id=${simulated.sourceId}`;assert.equal(invoice.data.status,'open');assert.equal(invoice.data.paymentMethod,'none');assert.equal(invoice.data.paidAt,'');
   const [attempt]=await sql`select status,settled_at from cms_mollie_payment_attempts where id=${simulated.id}`;assert.equal(attempt.status,'paid');assert.equal(attempt.settled_at,null);
   assert.equal((await sql`select id from cms_audit where action='mollie-payment-verified' and metadata->>'attemptId'=${simulated.id}`).length,0);
@@ -154,7 +179,10 @@ test('Mollie durable attempts: immutable snapshots, verified webhook settlement 
  });
  await t.test('wrong amount, credential rotation and refund evidence never settle another invoice',async()=>{
   const b=await fixture();current=provider(b,{amount:{currency:'EUR',value:'10.02'}});
+  const [revisionBefore]=await sql`select version from cms_domain_revision where id=true`;
   await assert.rejects(processMollieWebhook(b.providerId),(error:any)=>error.code==='payment-mismatch');
+  assert.ok(Number((await sql`select version from cms_domain_revision where id=true`)[0].version)>Number(revisionBefore.version),'A recorded verification failure refreshes its visible error status');
+  const [rejected]=await sql`select verified_at,provider_status,error_code from cms_mollie_payment_attempts where id=${b.id}`;assert.equal(rejected.verified_at,null);assert.equal(rejected.provider_status,null);assert.equal(rejected.error_code,'payment-mismatch');
   let [invoice]=await sql`select data from cms_sponsor_records where id=${b.sourceId}`;assert.equal(invoice.data.status,'open');
   current=provider(b,{_embedded:{refunds:[{id:'re_fixture'}],chargebacks:[]}});await processMollieWebhook(b.providerId);
   assert.equal((await sql`select status from cms_mollie_payment_attempts where id=${b.id}`)[0].status,'review');

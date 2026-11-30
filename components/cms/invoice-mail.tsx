@@ -5,11 +5,13 @@ import {Dialog} from 'radix-ui';
 import {CheckCircle2,FileText,Mail,RefreshCw,X} from 'lucide-react';
 import {money} from '@/lib/cms/sponsorship';
 import {useDialogFocusReturn} from './dialog-focus';
+import {MailDeliveryStatus,MolliePaymentStatus,type MollieStatusData} from './provider-delivery-status';
+import type {ResendDeliveryStatus} from '@/lib/cms/resend-status';
 import './invoice-payment.css';
 import './invoice-mail.css';
 
-type Delivery={id:string;status:'queued'|'accepted'|'failed'|'cancelled';recipient:string;createdAt:string;acceptedAt:string|null;error:string|null};
-type MailDetails={invoice:{number:string;status:'open'|'paid'|'cancelled';totalCents:number;recipient:string};payment:{enabled:boolean;mode:'test'|'live';reason:string;attempt:unknown};deliveries:Delivery[]};
+type Delivery={webhook?:ResendDeliveryStatus;id:string;status:'queued'|'accepted'|'failed'|'cancelled';recipient:string;createdAt:string;acceptedAt:string|null;error:string|null};
+type MailDetails={invoice:{number:string;status:'open'|'paid'|'cancelled';totalCents:number;recipient:string};payment:{enabled:boolean;mode:'test'|'live';reason:string;attempt:MollieStatusData|null};deliveries:Delivery[]};
 type Intent={operationId:string;action:'send'|'retry';deliveryId?:string};
 const statusLabels:Record<Delivery['status'],string>={queued:'In de verzendwachtrij',accepted:'Door de mailprovider geaccepteerd',failed:'Verzending mislukt',cancelled:'Verzending geannuleerd'};
 const dateLabel=(value:string)=>new Intl.DateTimeFormat('nl-NL',{timeZone:'Europe/Amsterdam',day:'numeric',month:'short',year:'numeric',hour:'2-digit',minute:'2-digit'}).format(new Date(value));
@@ -31,9 +33,9 @@ export function InvoiceMail({sourceKind,sourceId,invoiceNumber,totalCents,previo
  }
  useEffect(()=>{
   const current=new AbortController();controller.current=current;pendingIntent.current=null;setPending(null);setDetails(null);setError('');setNotice('');setBusy(false);
-  const refresh=()=>void load(current.signal).catch(reason=>{if(!current.signal.aborted)setError(reason instanceof Error?reason.message:'Laden mislukt.');});
-  refresh();window.addEventListener('focus',refresh);
-  return()=>{current.abort();window.removeEventListener('focus',refresh);};
+  const refresh=()=>{if(locked.current)return;void load(current.signal).catch(reason=>{if(!current.signal.aborted)setError(reason instanceof Error?reason.message:'Laden mislukt.');});};
+  refresh();window.addEventListener('focus',refresh);const interval=window.setInterval(refresh,5000);
+  return()=>{current.abort();window.removeEventListener('focus',refresh);window.clearInterval(interval);};
  },[sourceKind,sourceId]);
  const queued=!!details?.deliveries.some(delivery=>delivery.status==='queued');
  useEffect(()=>{
@@ -82,7 +84,7 @@ export function InvoiceMail({sourceKind,sourceId,invoiceNumber,totalCents,previo
    {details.invoice.status!=='open'&&<p className="mip-note">Deze factuur is {details.invoice.status==='paid'?'betaald':'geannuleerd'}. Een betaalverzoek versturen is niet meer mogelijk.</p>}
    {details.invoice.status==='open'&&(!details.payment.enabled||details.payment.mode!=='live')&&<div className="mip-note"><p>Stel Mollie in voor livebetalingen om een factuurmail met een betaallink te versturen.{details.payment.mode==='test'?' Er staat nu een testomgeving ingesteld.':''}</p><a href="/beheer?koppeling=mollie#instellingen" className="cms-button">Mollie instellen</a></div>}
    {!details.invoice.recipient&&<p className="mip-error">Deze factuur heeft geen vastgelegd e-mailadres.</p>}
-   <section className="iml-history" aria-label="Verzendgeschiedenis"><h3>Verzendgeschiedenis</h3>{!details.deliveries.length?<p>{previouslySent?'Deze factuur is eerder verstuurd. Nieuwe verzendingen verschijnen hier.':'Deze factuur is nog niet via deze verzendwijze verstuurd.'}</p>:<ul>{details.deliveries.slice().sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).map(delivery=><li key={delivery.id} data-mail-status={delivery.status}><div><strong>{statusLabels[delivery.status]}</strong><small>{delivery.recipient} · {dateLabel(delivery.createdAt)}</small>{delivery.status==='accepted'&&<small>Acceptatie bevestigt nog geen aflevering in de inbox.</small>}{delivery.error&&<p>{delivery.error}</p>}</div>{delivery.status==='failed'&&<button className="cms-button" type="button" disabled={busy||queued||!canSend||!!pending} onClick={()=>void act('retry',delivery.id)}><RefreshCw size={13}/>Dezelfde verzending proberen</button>}</li>)}</ul>}</section>
+   {details.payment.attempt&&<section className="iml-payment" aria-label="Mollie-betaalstatus"><MolliePaymentStatus attempt={details.payment.attempt}/></section>}<section className="iml-history" aria-label="Verzendgeschiedenis"><h3>Verzendgeschiedenis</h3>{!details.deliveries.length?<p>{previouslySent?'Deze factuur is eerder verstuurd. Nieuwe verzendingen verschijnen hier.':'Deze factuur is nog niet via deze verzendwijze verstuurd.'}</p>:<ul>{details.deliveries.slice().sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).map(delivery=><li key={delivery.id} data-mail-status={delivery.status}><div><MailDeliveryStatus status={delivery.status} webhook={delivery.webhook}/><small>{delivery.recipient} · {dateLabel(delivery.createdAt)}</small>{delivery.error&&<p>{delivery.error}</p>}</div>{delivery.status==='failed'&&<button className="cms-button" type="button" disabled={busy||queued||!canSend||!!pending} onClick={()=>void act('retry',delivery.id)}><RefreshCw size={13}/>Dezelfde verzending proberen</button>}</li>)}</ul>}</section>
   </>}
   {notice&&<p className="iml-success" role="status"><CheckCircle2 size={16}/>{notice}</p>}
   {queued&&<p className="mip-note" role="status">De verzending wordt verwerkt. De status wordt automatisch bijgewerkt.</p>}

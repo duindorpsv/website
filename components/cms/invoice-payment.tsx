@@ -2,33 +2,35 @@
 
 import {useEffect,useRef,useState} from 'react';
 import {Dialog} from 'radix-ui';
-import {CheckCircle2,Copy,CreditCard,ExternalLink,RefreshCw,X} from 'lucide-react';
+import {Copy,CreditCard,ExternalLink,RefreshCw,X} from 'lucide-react';
 import {useDialogFocusReturn} from './dialog-focus';
+import {MolliePaymentStatus,type MollieStatusData} from './provider-delivery-status';
 import {money} from '@/lib/cms/sponsorship';
 import './invoice-payment.css';
 
-type Attempt={id:string;status:string;providerId:string|null;checkoutUrl:string|null;errorCode:string|null;mode:'test'|'live'};
+type Attempt=MollieStatusData&{id:string;providerId:string|null;checkoutUrl:string|null;errorCode:string|null};
 type Payment={mode:'test'|'live';enabled:boolean;reason:string;attempt:Attempt|null};
 const closed=new Set(['failed','canceled','expired']);
-const labels:Record<string,string>={prepared:'Betaallink voorbereiden',uncertain:'Mollie heeft de aanvraag nog niet bevestigd',open:'Wacht op betaling',pending:'Betaling wordt verwerkt',authorized:'Betaling goedgekeurd, ontvangst volgt',paid:'Betaald',failed:'Betaling mislukt',canceled:'Betaling geannuleerd',expired:'Betaallink verlopen',review:'Controleer deze betaling in Mollie'};
+
 
 export function InvoicePayment({sourceKind,sourceId,invoiceNumber,totalCents,onClose,onUpdated}:{sourceKind:'sponsors'|'donors';sourceId:string;invoiceNumber:string;totalCents:number;onClose:()=>void;onUpdated:()=>Promise<void>}){
  const focusReturn=useDialogFocusReturn(),[payment,setPayment]=useState<Payment|null>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false),[copied,setCopied]=useState(false);
- const operation=useRef(crypto.randomUUID()),operationMode=useRef<'test'|'live'|null>(null),controller=useRef<AbortController|null>(null),locked=useRef(false);
+ const operation=useRef(crypto.randomUUID()),operationMode=useRef<'test'|'live'|null>(null),controller=useRef<AbortController|null>(null),locked=useRef(false),loadVersion=useRef(0);
  const params=new URLSearchParams({sourceKind,sourceId}).toString();
  async function load(signal?:AbortSignal){
+  const version=++loadVersion.current;
   const response=await fetch('/api/sponsorship/payments?'+params,{cache:'no-store',signal}),body=await response.json();
   if(!response.ok)throw Error(body.message||'De betaalgegevens konden niet worden geladen.');
-  if(!signal?.aborted){if(operationMode.current!==body.mode){operation.current=crypto.randomUUID();operationMode.current=body.mode;}setPayment(body);}
+  if(!signal?.aborted&&version===loadVersion.current){if(operationMode.current!==body.mode){operation.current=crypto.randomUUID();operationMode.current=body.mode;}setPayment(body);}
  }
  useEffect(()=>{
   const current=new AbortController();controller.current=current;operation.current=crypto.randomUUID();operationMode.current=null;setPayment(null);setError('');
-  const reload=()=>void load(current.signal).catch(reason=>{if(!current.signal.aborted)setError(reason instanceof Error?reason.message:'Laden mislukt.');});
-  reload();window.addEventListener('focus',reload);
-  return()=>{current.abort();window.removeEventListener('focus',reload);};
+  const reload=()=>{if(locked.current)return;void load(current.signal).catch(reason=>{if(!current.signal.aborted)setError(reason instanceof Error?reason.message:'Laden mislukt.');});};
+  reload();window.addEventListener('focus',reload);const interval=window.setInterval(reload,5000);
+  return()=>{current.abort();window.removeEventListener('focus',reload);window.clearInterval(interval);};
  },[sourceKind,sourceId]);
  async function act(verify=false){
-  if(locked.current)return;locked.current=true;setBusy(true);setError('');setCopied(false);
+  if(locked.current)return;locked.current=true;++loadVersion.current;setBusy(true);setError('');setCopied(false);
   const signal=controller.current?.signal;
   try{
    const previous=payment?.attempt;
@@ -47,7 +49,7 @@ export function InvoicePayment({sourceKind,sourceId,invoiceNumber,totalCents,onC
   <div className="mip-invoice"><CreditCard size={24}/><div><strong>{invoiceNumber}</strong><span>{money(totalCents)} inclusief btw</span></div>{payment&&<b className={payment.mode==='test'?'mip-mode test':'mip-mode'}>{payment.mode==='test'?'Testomgeving':'Liveomgeving'}</b>}</div>
   {!payment&&!error&&<p role="status">Betaalgegevens laden…</p>}
   {payment?.mode==='test'&&<p className="mip-note">Dit is een testbetaling. Er wordt geen echt geld afgeschreven en de factuur blijft openstaan.</p>}
-  {attempt&&<div className={`mip-status${paid?' paid':''}`} role="status">{paid&&<CheckCircle2 size={18}/>}<span><strong>{paid&&attempt.mode==='test'?'Testbetaling voltooid':labels[attempt.status]||'Betaalstatus wordt gecontroleerd'}</strong>{paid&&attempt.mode==='live'&&<small>De factuur is bijgewerkt op basis van de bevestigde betaling.</small>}{attempt.providerId&&<small>Betaalreferentie: {attempt.providerId}</small>}</span></div>}
+  {attempt&&<div className={`mip-status${paid?' paid':''}`} role="status"><MolliePaymentStatus attempt={attempt}/></div>}
   {attempt?.checkoutUrl&&!paid&&!closed.has(attempt.status)&&attempt.status!=='review'&&<div className="mip-link"><label>Betaallink<input aria-label="Mollie-betaallink" readOnly value={attempt.checkoutUrl}/></label><div><a className="cms-button primary" href={attempt.checkoutUrl} target="_blank" rel="noreferrer">{attempt.mode==='test'?'Testbetaling openen':'Betaallink openen'} <ExternalLink size={14}/></a><button className="cms-button" type="button" onClick={async()=>{try{await navigator.clipboard.writeText(attempt.checkoutUrl!);setCopied(true);}catch{setError('Selecteer en kopieer de betaallink uit het veld.');}}}><Copy size={14}/>{copied?'Gekopieerd':'Link kopiëren'}</button></div></div>}
   {payment&&!payment.enabled&&!attempt&&<div className="mip-note"><p>{payment.reason}</p><a href="/beheer?koppeling=mollie#instellingen" className="cms-button">Mollie instellen <ExternalLink size={13}/></a></div>}
   {error&&<p className="mip-error" role="alert">{error}</p>}

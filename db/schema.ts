@@ -1,6 +1,7 @@
 import {pgTable,text,boolean,timestamp,integer,bigint,jsonb,index,uniqueIndex,primaryKey,uuid,type AnyPgColumn} from 'drizzle-orm/pg-core';
 export * from './sponsor-schema';
 export * from './mollie-schema';
+export * from './resend-schema';
 export * from './board-schema';
 const time=(name:string)=>timestamp(name,{withTimezone:true});
 export const archiveCatalog=pgTable('cms_archive_catalog',{kind:text('kind').notNull(),id:text('id').notNull(),draft:jsonb('draft').notNull(),live:jsonb('live'),aliases:jsonb('aliases').notNull().default([]),version:integer('version').notNull().default(1),seedHash:text('seed_hash'),updatedAt:time('updated_at').notNull().defaultNow()},t=>[primaryKey({columns:[t.kind,t.id]}),index('archive_catalog_kind_idx').on(t.kind,t.updatedAt)]).enableRLS();
