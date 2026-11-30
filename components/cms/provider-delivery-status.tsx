@@ -32,6 +32,6 @@ export function MolliePaymentStatus({attempt,compact=false}:{attempt?:MollieStat
   <span className="pds-provider">Mollie · {attempt.mode==='test'?'Test':'Live'}</span><strong>{attempt.status==='paid'&&attempt.mode==='test'?'Testbetaling voltooid':mollieStatusLabels[attempt.status]||'Betaalstatus wordt gecontroleerd'}</strong>
   {awaitingVerification&&<small>Nieuwe melding ontvangen; controle bij Mollie volgt.</small>}
   <EventTime label="Webhook ontvangen" value={attempt.webhookReceivedAt}/><EventTime label="Bij Mollie gecontroleerd" value={attempt.verifiedAt}/>
-  {!compact&&attempt.providerId&&<small>Betaalreferentie: {attempt.providerId}</small>}{attempt.mode==='test'&&!compact&&<small>Een testbetaling boekt de factuur niet af.</small>}
+  {!compact&&attempt.providerId&&<small>Betaalreferentie: {attempt.providerId}</small>}{attempt.status==='paid'&&attempt.mode==='live'&&!compact&&<small>De factuur is bijgewerkt op basis van de bevestigde betaling.</small>}{attempt.mode==='test'&&!compact&&<small>Een testbetaling boekt de factuur niet af.</small>}
  </span>;
 }
