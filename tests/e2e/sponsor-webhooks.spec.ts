@@ -34,7 +34,7 @@ test('central webhook settings keep the signing secret write-only and explain au
  for(const event of ['email.delivered','email.opened','email.clicked','email.bounced','email.complained'])await expect(resend).toContainText(event);
  await expect(mollie).toContainText('Automatisch gekoppeld');await expect(mollie).toContainText('geen aparte webhook of geheime sleutel');await expect(mollie.locator('input[type=password]')).toHaveCount(0);
  await input.fill(secret);await resend.getByRole('button',{name:'Resend-webhook opslaan',exact:true}).click();
- await expect(page.getByRole('alert')).toContainText('De ondertekeningssleutel kon niet worden opgeslagen');await expect(input).toHaveValue('');await expect(page.locator('body')).not.toContainText(secret);
+ await expect(page.locator('.wh-settings').getByRole('alert')).toContainText('De ondertekeningssleutel kon niet worden opgeslagen');await expect(input).toHaveValue('');await expect(page.locator('body')).not.toContainText(secret);
  await input.fill(secret);await resend.getByRole('button',{name:'Resend-webhook opslaan',exact:true}).click();
  await expect(resend.locator('.wh-state')).toHaveText('Ingesteld');await expect(input).toHaveValue('');await expect(page.locator('body')).not.toContainText(secret);
  await page.reload();await expect(input).toHaveValue('');await expect(resend).toContainText('Er is een sleutel ingesteld');
