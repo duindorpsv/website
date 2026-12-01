@@ -12,6 +12,7 @@ import type {SponsorEvent,SponsorSettings,SponsorInvoice} from '@/lib/cms/sponso
 import './sponsor-settings-panel.css';
 import {MollieStreamSummary} from './mollie-stream-summary';
 import {RecordAction} from './record-action';
+import {defaultSponsorWeeklyActionReminderTemplate,normalizeSponsorWeeklyReminderTemplate,renderSponsorWeeklyReminder,sponsorWeeklyActionReminderTemplateSchema} from '@/lib/cms/sponsor-weekly-template';
 
 const emailValid=(value:string)=>/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value);
 const clubFields=[{key:'legalName',label:'Statutaire clubnaam',placeholder:'Duindorp Sportvereniging'},{key:'address',label:'Clubadres',placeholder:'Adres, postcode en plaats'},{key:'companyNumber',label:'KvK-nummer club',placeholder:'KvK-nummer'},{key:'representative',label:'Vertegenwoordiger',placeholder:'Naam bevoegd vertegenwoordiger'},{key:'representativeFunction',label:'Functie vertegenwoordiger',placeholder:'Bijvoorbeeld voorzitter'},{key:'email',label:'E-mailadres club',placeholder:'secretariaat@duindorpsv.nl'}] as const;
@@ -23,6 +24,8 @@ export function SponsorSettingsPanel(){
  const [reminderInput,setReminderInput]=useState(data.settings.reminderDays.join(', '));
  const [event,setEvent]=useState<SponsorEvent|null>(null),[error,setError]=useState('');
  const allowed=can('sponsors'),eventsPage=usePagination(data.events);
+ const weeklyTemplate=draft.weeklyActionReminderTemplate??defaultSponsorWeeklyActionReminderTemplate;
+ const preview=(()=>{try{const monday=new Date();monday.setUTCDate(monday.getUTCDate()-(monday.getUTCDay()+6)%7);return renderSponsorWeeklyReminder({recipientName:'Commissielid',weekStart:monday.toISOString().slice(0,10),actions:[{sponsorName:'Voorbeeldsponsor',title:'Afgesproken sponsorbord plaatsen',dueDate:''},{sponsorName:'Tweede voorbeeldsponsor',title:'Bevestigde websitevermelding bijwerken',dueDate:''}],baseUrl:'https://duindorpsv.nl'},weeklyTemplate).text;}catch{return '';}})();
  useEffect(()=>beginEdit('record:sponsor-settings'),[beginEdit]);
  useEffect(()=>{if(event)beginEdit('record:'+event.id)},[event?.id,beginEdit]);
  useEffect(()=>{if(storageError)setError(storageError)},[storageError]);
@@ -33,9 +36,10 @@ export function SponsorSettingsPanel(){
   if(reminders.some(value=>!Number.isInteger(value)||value<0||value>365)){setError('Gebruik herinneringstermijnen van 0 tot en met 365 dagen, gescheiden met komma’s.');return;}
   const club=Object.fromEntries(clubFields.map(field=>[field.key,(draft.contractClubDetails?.[field.key]||'').trim()]));
   if(Object.values(club).some(value=>value.length>500)||club.email&&!emailValid(club.email)){setError('Controleer de verenigingsgegevens en het e-mailadres.');return;}
+  if(!sponsorWeeklyActionReminderTemplateSchema.safeParse(weeklyTemplate).success){setError('Controleer het herinneringstemplate: gebruik een onderwerp van maximaal 200 tekens zonder regelafbrekingen en teksten van maximaal 4.000 tekens.');return;}
   const ok=await update(next=>{
    const current=readSponsorship(next).settings;
-   saveSponsorSettings(next,userId,{...current,committeeEmail:draft.committeeEmail.trim(),defaultTerms:draft.defaultTerms,defaultPaymentTerms:draft.defaultPaymentTerms,vatNote:draft.vatNote,mollieEnabled:false,reminderDays:[...new Set(reminders)].sort((a,b)=>b-a),contractClubDetails:club});
+   saveSponsorSettings(next,userId,{...current,committeeEmail:draft.committeeEmail.trim(),defaultTerms:draft.defaultTerms,defaultPaymentTerms:draft.defaultPaymentTerms,vatNote:draft.vatNote,mollieEnabled:false,reminderDays:[...new Set(reminders)].sort((a,b)=>b-a),contractClubDetails:club,weeklyActionReminderTemplate:normalizeSponsorWeeklyReminderTemplate(weeklyTemplate)});
   },'Sponsorinstellingen opgeslagen.');
   if(!ok)setError('De instellingen zijn niet opgeslagen. Controleer de melding en probeer opnieuw.');
  }
@@ -67,6 +71,13 @@ export function SponsorSettingsPanel(){
       <p className="sb-no-margin">Herinneringen worden via de achtergrondverwerking voorbereid voor de gekoppelde contactpersonen.</p>
      </div></section>
     </div>
+    <section className="sb-panel sb-weekly-reminder"><div className="sb-panel-head"><h3>Wekelijkse actieherinnering</h3></div><div className="sb-panel-body">
+     <p>Iedere maandag om 12:00 uur (Nederlandse tijd, Europe/Amsterdam) krijgt ieder gekoppeld commissielid één e-mail met zijn of haar openstaande acties uit bevestigde sponsorafspraken. Afgehandelde acties worden overgeslagen. Zonder openstaande acties wordt geen e-mail verstuurd.</p>
+     <p className="sb-weekly-template-help" id="sb-weekly-template-help">Gebruik <code>{'{{naam}}'}</code> voor de naam van het commissielid, <code>{'{{aantal}}'}</code> voor het aantal acties en <code>{'{{week}}'}</code> voor de maandagdatum. De aanhef, opsomming met acties en link naar de backoffice worden automatisch toegevoegd. Tekst wordt als gewone tekst verwerkt.</p>
+     <label className="cms-field"><span>Onderwerp herinneringsmail</span><input required maxLength={200} aria-describedby="sb-weekly-template-help" value={weeklyTemplate.subject} onChange={event=>setDraft({...draft,weeklyActionReminderTemplate:{...weeklyTemplate,subject:event.target.value}})}/></label>
+     <div className="sb-form-grid"><label className="cms-field"><span>Inleiding</span><textarea rows={4} maxLength={4000} aria-describedby="sb-weekly-template-help" value={weeklyTemplate.intro} onChange={event=>setDraft({...draft,weeklyActionReminderTemplate:{...weeklyTemplate,intro:event.target.value}})}/></label><label className="cms-field"><span>Afsluiting</span><textarea rows={4} maxLength={4000} aria-describedby="sb-weekly-template-help" value={weeklyTemplate.closing} onChange={event=>setDraft({...draft,weeklyActionReminderTemplate:{...weeklyTemplate,closing:event.target.value}})}/></label></div>
+     <details className="sb-weekly-template-preview"><summary>Voorbeeld van de herinneringsmail</summary>{preview?<pre>{preview}</pre>:<p>Vul een geldig onderwerp en geldige teksten in om het voorbeeld te bekijken.</p>}</details>
+    </div></section>
     <section className="sb-panel"><div className="sb-panel-head"><h3>De club als contractpartij</h3></div><div className="sb-panel-body"><p>Deze gegevens worden gebruikt in nieuwe voorstellen. Bestaande vastgezette documenten blijven behouden.</p><div className="sb-form-grid">{clubFields.map(field=><label className="cms-field" key={field.key}><span>{field.label}</span><input type={field.key==='email'?'email':'text'} maxLength={500} value={draft.contractClubDetails?.[field.key]||''} placeholder={field.placeholder} onChange={event=>setDraft({...draft,contractClubDetails:{...draft.contractClubDetails,[field.key]:event.target.value}})}/></label>)}</div></div></section>
     <div><button type="submit" className="cms-button primary"><Save size={15}/>Instellingen bewaren</button></div>
    </fieldset>

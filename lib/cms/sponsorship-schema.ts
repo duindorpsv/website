@@ -2,6 +2,7 @@ import {z} from 'zod';
 import {validatedInvoicePaymentUrl} from './invoice-payment-link';
 import {sponsorSnapshotBytes,sponsorDocumentHash,calculateSponsorProposalTotals,getSponsorInvoiceTotals} from './sponsorship';
 import {getSponsorBusinessReadiness,validateSponsorContractTemplate} from './sponsor-contracts';
+import {sponsorWeeklyActionReminderTemplateSchema} from './sponsor-weekly-template';
 const text=z.string(),id=text.min(1),date=text.refine(v=>!v||Number.isFinite(Date.parse(v)),'Ongeldige sponsordatum'),cents=z.number().int().nonnegative().max(1_000_000_000);
 const resendDeliveryState=z.enum(['sent','delivered','opened','clicked','delayed','bounced','complained','failed','suppressed']);
 const resendDeliveryStatus=z.object({status:resendDeliveryState,lastEventAt:date.refine(Boolean),deliveredAt:date,openedAt:date,clickedAt:date,problemAt:date}).strict();
@@ -78,7 +79,7 @@ export const sponsorshipSchema=z.object({
  activities:unique(z.object({id,sponsorId:id,at:date,actorId:text,kind:z.enum(['note','proposal','agreement','invoice','task','profile','event','reminder']),title:text,detail:text,internal:z.boolean()})),
  profileRequests:unique(z.object({id,sponsorId:id,userId:id,profile,status:z.enum(['pending','approved','rejected']),createdAt:date,reviewedAt:date,reviewedBy:text})),
  events:unique(z.object({id,title:text,description:text,date,location:text,capacity:z.number().int().positive(),registrations:z.array(z.object({userId:id,sponsorId:id,guests:z.number().int().positive().max(20),at:date}))})),
- settings:z.object({invoiceNumbering:invoiceNumberingSchema.optional(),contractClubDetails:z.object({legalName:text.max(500).optional(),address:text.max(500).optional(),companyNumber:text.max(500).optional(),representative:text.max(500).optional(),representativeFunction:text.max(500).optional(),email:text.max(500).optional()}).optional(),committeeEmail:text,defaultTerms:text,defaultPaymentTerms:text,vatNote:text,mollieEnabled:z.boolean(),reminderDays:z.array(z.number().int().nonnegative())})
+ settings:z.object({weeklyActionReminderTemplate:sponsorWeeklyActionReminderTemplateSchema.optional(),invoiceNumbering:invoiceNumberingSchema.optional(),contractClubDetails:z.object({legalName:text.max(500).optional(),address:text.max(500).optional(),companyNumber:text.max(500).optional(),representative:text.max(500).optional(),representativeFunction:text.max(500).optional(),email:text.max(500).optional()}).optional(),committeeEmail:text,defaultTerms:text,defaultPaymentTerms:text,vatNote:text,mollieEnabled:z.boolean(),reminderDays:z.array(z.number().int().nonnegative())})
 }).superRefine((s,ctx)=>{
  const sponsorIds=new Set(s.sponsors.map(v=>v.id)),itemIds=new Set(s.items.map(v=>v.id)),agreementIds=new Set(s.agreements.map(v=>v.id));
  const fail=(message:string)=>ctx.addIssue({code:'custom',message});

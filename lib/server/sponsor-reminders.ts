@@ -27,6 +27,9 @@ async function recipients(tx:any,state:CmsState,reminder:SponsorReminder){
 }
 export async function queueSponsorReminder(tx:any,state:CmsState,id:string,manualOperation=''){
  const reminder=getSponsorReminders(state).find(r=>r.id===id);if(!reminder)return;
+ // Open execution tasks are bundled by the weekly scheduler. Explicit manual
+ // reminders keep working without adding automatic individual task emails.
+ if(reminder.kind==='task'&&!manualOperation)return;
  const bucket=manualOperation?'manual-'+manualOperation:threshold(reminder,state);if(!bucket)return;
  for(const account of await recipients(tx,state,reminder)){
   const deliveryId=digestText('sponsor-reminder\0'+reminder.id+'\0'+account.id+'\0'+bucket);

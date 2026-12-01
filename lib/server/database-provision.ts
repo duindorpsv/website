@@ -58,4 +58,10 @@ export async function provisionDatabase(sql:any,password:string,onStage:(stage:P
   }
   const [paymentLinks]=await sql`select to_regclass('public.cms_invoice_payment_links') is not null as present`;
   if(paymentLinks.present)await sql`revoke delete,truncate on cms_invoice_payment_links from duindorp_app`;
+  const [weeklyReminders]=await sql`select to_regclass('public.cms_sponsor_weekly_reminders') is not null as present`;
+  if(weeklyReminders.present)await sql`revoke delete,truncate on cms_sponsor_weekly_reminders from duindorp_app`;
+  const [weeklySchedule]=await sql`select to_regclass('public.cms_sponsor_weekly_reminder_schedule') is not null as present`;
+  if(weeklySchedule.present)await sql`revoke insert,update,delete,truncate on cms_sponsor_weekly_reminder_schedule from duindorp_app`;
+  const [weeklyRuns]=await sql`select to_regclass('public.cms_sponsor_weekly_reminder_runs') is not null as present`;
+  if(weeklyRuns.present)await sql`revoke update,delete,truncate on cms_sponsor_weekly_reminder_runs from duindorp_app`;
 }

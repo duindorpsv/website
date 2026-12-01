@@ -7,6 +7,7 @@ import {enrichSponsorMailStatuses} from './resend-status';
 import {enrichInvoiceMailStatuses} from './invoice-mail';
 import {readMollieConfiguration} from './mollie-settings';
 import {readMollieInvoiceStatuses} from './mollie-webhook-status';
+import {readPersonalSponsorWeeklyReminder} from './sponsor-weekly-reminders';
 const query=z.object({mode:z.enum(['directory','sponsorship','donors','portal','accounts']).default('directory'),companyId:z.string().max(191).default(''),personId:z.string().max(191).default(''),search:z.string().max(150).default(''),feature:z.string().max(40).default(''),source:z.string().max(40).default(''),account:z.string().max(40).default(''),page:z.coerce.number().int().min(1).max(100000).default(1),pageSize:z.coerce.number().refine(n=>[25,50,100].includes(n)).default(25)});
 export function parseWorkspaceQuery(url:string):WorkspaceQuery{return query.parse(Object.fromEntries(new URL(url).searchParams));}
 export async function workspaceRead(request:Request,portal=false){
@@ -33,9 +34,10 @@ export async function workspaceRead(request:Request,portal=false){
   }
   const [revision]=await tx`select version from cms_domain_revision where id=true`;
   const read=portal?await tx`select reference_id from cms_sponsor_notification_reads where user_id=${p.id}`:[];
+  const weeklyActionReminder=!portal&&q.mode==='sponsorship'?(await readPersonalSponsorWeeklyReminder(tx,p,store.state))??undefined:undefined;
   const abilities=Object.fromEntries(['users','people','directory','sponsors'].map(module=>[module,!p.teamScoped&&p.grants.some(g=>(g.module==='*'||g.module===module)&&(module==='users'?['*','manage']:['*','update','create','delete','publish','manage']).includes(g.action))]));
   if(q.mode==='donors')abilities.sponsors=sponsorStaff(p);
   Object.assign(abilities,{'donors':donorRight(p),'donors-manage':donorRight(p,'manage'),'donors-invoice':donorRight(p,'invoice'),'donors-settings':donorRight(p,'settings')});
-  return {...projection,abilities,personal:'personal' in projection?projection.personal:undefined,notificationReadIds:read.map(r=>r.reference_id),listing,revision:String(revision.version),context:contextFingerprint(p,store)};
+  return {...projection,abilities,personal:'personal' in projection?projection.personal:undefined,weeklyActionReminder,notificationReadIds:read.map(r=>r.reference_id),listing,revision:String(revision.version),context:contextFingerprint(p,store)};
  });
 }
