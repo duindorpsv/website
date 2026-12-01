@@ -16,7 +16,7 @@ const modes=['test','live'] as const;
 export function canManageMollieServer(p:Principal){return !p.teamScoped&&(p.roleId==='admin'||['manage','update','create'].some(action=>has(p,'settings',action)));}
 function requireManage(p:Principal){if(!canManageMollieServer(p))throw new CmsError('forbidden','Voor Mollie zijn clubbrede instellingenrechten nodig.',403);}
 function clearCatalog(settings:MollieSettings,mode:MollieMode){const env=settings.environments[mode];env.catalog=emptyMollieCatalog();env.paymentsEnabled=false;env.streams=env.streams.map(row=>({...row,enabled:false,profileId:''}));}
-async function assertConnection(settings:MollieSettings,mode:MollieMode,transaction?:any){
+export async function assertMollieConnection(settings:MollieSettings,mode:MollieMode,transaction?:any){
  const env=settings.environments[mode],credential=await readMollieCredential(mode,undefined,transaction);
  if(credential.binding.authMode==='advanced-token')requireMollieScopes(credential,['organizations.read','profiles.read','balances.read','payments.read']);
  const reference=credential.source==='stored-api-key'?'stored-api-key':`MOLLIE_${mode.toUpperCase()}_TOKEN`;
@@ -27,11 +27,11 @@ export async function readMollieConfiguration(transaction?:any):Promise<{setting
  const tx=transaction||sqlClient(),[row]=await tx`select draft,version from cms_records where id=${RECORD_ID} and module='mollieSettings' and deleted_at is null`;
  let settings=createMollieSettings();
  if(row){const parsed=mollieSettingsSchema.safeParse(row.draft);if(!parsed.success)throw new CmsError('mollie-configuration','De opgeslagen betaalinrichting vereist controle door een beheerder.',503);settings=parsed.data;}
- for(const mode of modes){const catalog=settings.environments[mode].catalog;if(catalog.source==='none')continue;try{const credential=await assertConnection(settings,mode,tx);if(catalog.bindingId!==credential.binding.id||catalog.organizationId!==credential.binding.organizationId)clearCatalog(settings,mode);}catch{clearCatalog(settings,mode);}}
+ for(const mode of modes){const catalog=settings.environments[mode].catalog;if(catalog.source==='none')continue;try{const credential=await assertMollieConnection(settings,mode,tx);if(catalog.bindingId!==credential.binding.id||catalog.organizationId!==credential.binding.organizationId)clearCatalog(settings,mode);}catch{clearCatalog(settings,mode);}}
  const configHash=createHash('sha256').update(JSON.stringify(settings)).digest('hex');return {settings,version:Number(row?.version||0),configHash};
 }
 export async function resolveMollieServerRoute(streamCode:string,selectedMode?:MollieMode,transaction?:any){
- const config=await readMollieConfiguration(transaction),mode=selectedMode||config.settings.mode,credential=await assertConnection(config.settings,mode,transaction),catalog=config.settings.environments[mode].catalog;
+ const config=await readMollieConfiguration(transaction),mode=selectedMode||config.settings.mode,credential=await assertMollieConnection(config.settings,mode,transaction),catalog=config.settings.environments[mode].catalog;
  if(catalog.bindingId!==credential.binding.id||catalog.organizationId!==credential.binding.organizationId)throw new CmsError('mollie-binding-changed','Vernieuw de Mollie-catalogus en controleer de accountbinding.',409);
  const route=getMollieStreamRoute(config.settings,streamCode,mode);if(!route.available)throw new CmsError('mollie-route-unavailable',route.reason,409);
  return {...config,route,credential};
@@ -68,7 +68,7 @@ async function validateStreams(settings:MollieSettings,mode:MollieMode,next:Moll
  const env=settings.environments[mode];
  for(const old of env.streams){const row=next.find(value=>value.id===old.id);if(MOLLIE_BUILTIN_CODES.includes(old.code as any)&&(!row||row.code!==old.code))throw new CmsError('mollie-builtin','Behoud de vaste geldstromen. Deze kunnen alleen worden uitgeschakeld.',422);if(row&&row.code!==old.code)throw new CmsError('mollie-code','De code van een bestaande geldstroom blijft behouden.',422);}
  env.streams=next;
- for(const row of next){if(row.profileId&&!env.catalog.profiles.some(p=>p.id===row.profileId))throw new CmsError('mollie-profile','Kies een profiel uit de huidige catalogus.',422);if(row.enabled){await assertConnection(settings,mode,transaction);const route=getMollieStreamRoute(settings,row.code,mode);if(!route.available)throw new CmsError('mollie-route-unavailable',route.reason,422);}}
+ for(const row of next){if(row.profileId&&!env.catalog.profiles.some(p=>p.id===row.profileId))throw new CmsError('mollie-profile','Kies een profiel uit de huidige catalogus.',422);if(row.enabled){await assertMollieConnection(settings,mode,transaction);const route=getMollieStreamRoute(settings,row.code,mode);if(!route.available)throw new CmsError('mollie-route-unavailable',route.reason,422);}}
 }
 export async function commandMollieWorkspace(request:Request,input:unknown){
  const command=commandSchema.parse(input),actor=await workspaceActor(request.headers);
@@ -78,7 +78,7 @@ export async function commandMollieWorkspace(request:Request,input:unknown){
   await sqlClient().begin(async tx=>{requireManage(await freshActor(tx,actor));await workspaceRate('mollie-sync:'+actor.p.id,5,60,tx);});
   const current=await readMollieConfiguration();if(current.version!==command.expectedVersion)throw new CmsError('conflict','De betaalinstellingen zijn gewijzigd. Herlaad het scherm.',409);
   if(command.action==='api-key'){const verified=await verifyMollieProfileKey(command.mode,command.apiKey);newCredential=verified.credential;catalog=verified.catalog;bindingId=newCredential.binding.id;}
-  else{const credential=await assertConnection(current.settings,command.mode);bindingId=credential.binding.id;catalog=await fetchMollieCatalog(credential);}
+  else{const credential=await assertMollieConnection(current.settings,command.mode);bindingId=credential.binding.id;catalog=await fetchMollieCatalog(credential);}
  }
  return sqlClient().begin(async tx=>{
   await tx`select pg_advisory_xact_lock(736497)`;
@@ -87,7 +87,7 @@ export async function commandMollieWorkspace(request:Request,input:unknown){
   if(current.version!==command.expectedVersion)throw new CmsError('conflict','De betaalinstellingen zijn ondertussen gewijzigd. Herlaad het scherm.',409);
   const settings=structuredClone(current.settings),env=settings.environments[command.mode];
   if(command.action==='preview'){
-   const credential=await assertConnection(settings,command.mode,tx),route=await resolveMollieServerRoute(command.streamCode,command.mode,tx),preview=buildMolliePaymentPreview(settings,command.streamCode,command,command.mode);
+   const credential=await assertMollieConnection(settings,command.mode,tx),route=await resolveMollieServerRoute(command.streamCode,command.mode,tx),preview=buildMolliePaymentPreview(settings,command.streamCode,command,command.mode);
    if(credential.binding.authMode==='advanced-token'){preview.body.profileId=route.route.profile!.id;if(credential.binding.testmodeParameter)preview.body.testmode=command.mode==='test';}
    return {preview};
   }
@@ -112,19 +112,19 @@ export async function commandMollieWorkspace(request:Request,input:unknown){
    env.authMode=command.authMode;env.credentialReference=command.credentialReference;env.currentProfileId=command.currentProfileId;
   }
   if(command.action==='sync'||command.action==='activation'&&command.enabled){
-   const credential=await assertConnection(settings,command.mode,tx);if(!catalog||credential.binding.id!==bindingId)throw new CmsError('mollie-binding-changed','De toegang is tijdens het ophalen gewijzigd. Probeer opnieuw.',409);
+   const credential=await assertMollieConnection(settings,command.mode,tx);if(!catalog||credential.binding.id!==bindingId)throw new CmsError('mollie-binding-changed','De toegang is tijdens het ophalen gewijzigd. Probeer opnieuw.',409);
    catalog.links=env.catalog.bindingId===catalog.bindingId?env.catalog.links.filter(link=>catalog!.profiles.some(row=>row.id===link.profileId)&&catalog!.balances.some(row=>row.id===link.balanceId)):[];
    env.catalog=catalog;env.streams=env.streams.map(row=>catalog!.profiles.some(profile=>profile.id===row.profileId)?row:{...row,enabled:false,profileId:''});
   }
   if(command.action==='confirm-link'){
-   await assertConnection(settings,command.mode,tx);
+   await assertMollieConnection(settings,command.mode,tx);
    if(!mollieCatalogFresh(env.catalog)||!env.catalog.profiles.some(row=>row.id===command.profileId)||!env.catalog.balances.some(row=>row.id===command.balanceId&&row.status==='active'&&row.currency==='EUR'))throw new CmsError('mollie-link','Vernieuw de catalogus en kies een bekend profiel met een actieve EUR-balans.',422);
    env.catalog.links=env.catalog.links.filter(row=>row.profileId!==command.profileId);env.catalog.links.push({profileId:command.profileId,balanceId:command.balanceId,verifiedBy:'manual',verifiedAt:new Date().toISOString(),evidence:command.evidence});
   }
   if(command.action==='streams')await validateStreams(settings,command.mode,command.streams,tx);
   if(command.action==='activation'){
    if(command.enabled){
-    const credential=await assertConnection(settings,command.mode,tx);requireMollieScopes(credential,['payments.write']);
+    const credential=await assertMollieConnection(settings,command.mode,tx);requireMollieScopes(credential,['payments.write']);
     const enabled=env.streams.filter(row=>row.enabled);
     if(!enabled.length||enabled.some(row=>!getMollieStreamRoute(settings,row.code,command.mode).available))throw new CmsError('mollie-activation','Richt eerst minimaal één bruikbare geldstroom in en controleer de betaalroute.',422);
    }

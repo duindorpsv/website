@@ -1,4 +1,4 @@
-const stages = ['archive-initialization', 'sportlink-scheduler', 'sponsor-scheduler', 'sponsor-weekly-scheduler', 'storage', 'claim', 'job', 'retention', 'orphan-cleanup', 'idle', 'retry-delay', 'shutdown'] as const;
+const stages = ['archive-initialization', 'mollie-catalog-refresh', 'sportlink-scheduler', 'sponsor-scheduler', 'sponsor-weekly-scheduler', 'storage', 'claim', 'job', 'retention', 'orphan-cleanup', 'idle', 'retry-delay', 'shutdown'] as const;
 export type WorkerStage = typeof stages[number];
 export type WorkerStallReport = {code: 'worker-stalled'; stage: WorkerStage; elapsed_ms: number};
 type WatchdogOptions = {onStall?: (report: WorkerStallReport) => void; now?: () => number; timeoutMs?: number};

@@ -24,11 +24,12 @@ test('invoice mail confirms its accepted receipt before closing once, keeps fail
  type Delivery={id:string;status:'queued'|'accepted'|'failed';recipient:string;createdAt:string;acceptedAt:string;error:string};
  const deliveries:{sponsors:Delivery[];donors:Delivery[]}={sponsors:[],donors:[]};
  const commands:{sourceKind:'sponsors'|'donors';sourceId:string;operationId:string;action:string;deliveryId?:string}[]=[];
- let rejectFirst=true,queuedReads=0,mode:'test'|'live'='live',failStatusAfterDonorPost=false,nextOutcome:'accepted'|'failed'|'pending'='accepted',mailReads=0,retryQueued=false,failSponsorRead=false;
+ let rejectFirst=true,queuedReads=0,mode:'test'|'live'='live',paymentEnabled=true,paymentReason='',expiredAttempt=false,settingsAllowed=true,failStatusAfterDonorPost=false,nextOutcome:'accepted'|'failed'|'pending'='accepted',mailReads=0,retryQueued=false,failSponsorRead=false;
  await page.route('**/api/cms/sponsor-workspace?**',async route=>{
   const response=await route.fetch(),body=await response.json();
   if(response.ok()&&body.state?.sponsorship){
    const sponsorship=body.state.sponsorship;
+   body.abilities={...body.abilities,settings:settingsAllowed};
    sponsorship.invoices=[sponsorInvoice];
    sponsorship.donors={people:[donorInvoice.recipient],contributions:[],invoices:[donorInvoice]};
   }
@@ -42,7 +43,7 @@ test('invoice mail confirms its accepted receipt before closing once, keeps fail
    if(sourceKind==='sponsors'&&failSponsorRead){failSponsorRead=false;await route.abort('connectionreset');return;}
    if(deliveries[sourceKind].some(row=>row.status==='queued')&&++queuedReads>=2&&nextOutcome!=='pending'){const delivery=deliveries[sourceKind].find(row=>row.status==='queued')!;delivery.status=nextOutcome==='failed'?'failed':'accepted';delivery.acceptedAt=nextOutcome==='failed'?'':createdAt;delivery.error=nextOutcome==='failed'?'Fictieve tijdelijke verzendfout':'';}
    const invoice=sourceKind==='sponsors'?sponsorInvoice:donorInvoice;
-   await route.fulfill({json:{ok:true,invoice:{number:invoice.number,status:invoice.status,totalCents:invoice.totalCents,recipient},payment:{enabled:true,mode,reason:'',attempt:null},deliveries:deliveries[sourceKind]}});return;
+   await route.fulfill({json:{ok:true,invoice:{number:invoice.number,status:invoice.status,totalCents:invoice.totalCents,recipient},payment:{enabled:paymentEnabled,mode,reason:paymentReason,attempt:expiredAttempt?{id:'expired-fixture',status:'expired',mode:'live',errorCode:null,webhookReceivedAt:'',verifiedAt:createdAt,providerStatus:'expired'}:null},deliveries:deliveries[sourceKind]}});return;
   }
   const command=route.request().postDataJSON();commands.push(command);
   if(rejectFirst){rejectFirst=false;await route.abort('connectionreset');return;}
@@ -74,6 +75,20 @@ test('invoice mail confirms its accepted receipt before closing once, keeps fail
  let dialog=page.getByRole('dialog');
  await expect(dialog).toContainText(recipient);
  await expect(dialog).toContainText('Inloggen is niet nodig');
+ // A connected route can require a catalog refresh. Show the real reason,
+ // retain the send guard and never claim that an expired attempt disconnected it.
+ paymentEnabled=false;paymentReason='Vernieuw eerst de profiel- en balanscatalogus.';expiredAttempt=true;
+ await dialog.getByRole('button',{name:'Status verversen',exact:true}).click();
+ await expect(dialog).toContainText(paymentReason);await expect(dialog).toContainText('Betaalpoging verlopen');
+ await expect(dialog).not.toContainText('Stel Mollie in');await expect(dialog.getByRole('link',{name:'Mollie-instellingen bekijken',exact:true})).toBeVisible();
+ await expect(dialog.getByRole('button',{name:'Factuur versturen',exact:true})).toBeDisabled();expect(commands).toHaveLength(0);
+ settingsAllowed=false;await dialog.locator('.mip-actions').getByRole('button',{name:'Sluiten',exact:true}).click();
+ await page.reload();await page.getByRole('navigation',{name:'Sponsoring onderdelen'}).getByRole('button',{name:'Facturen',exact:false}).click();
+ await page.getByRole('row').filter({hasText:sponsorInvoice.number}).getByRole('button',{name:'Factuur versturen',exact:true}).click();dialog=page.getByRole('dialog',{name:'Factuur versturen',exact:true});
+ await expect(dialog).toContainText(paymentReason);await expect(dialog.getByRole('link',{name:'Mollie-instellingen bekijken',exact:true})).toHaveCount(0);await expect(dialog).toContainText('Een beheerder kan de betaalinstellingen controleren.');
+ paymentEnabled=true;paymentReason='';await dialog.getByRole('button',{name:'Status verversen',exact:true}).click();
+ await expect(dialog.getByRole('button',{name:'Factuur versturen',exact:true})).toBeEnabled();await expect(dialog).not.toContainText('betaalinstellingen controleren');await expect(dialog).toContainText('Betaalpoging verlopen');
+ expiredAttempt=false;
  await dialog.getByRole('button',{name:'Factuur versturen',exact:true}).evaluate(button=>{(button as HTMLButtonElement).click();(button as HTMLButtonElement).click();});
  await expect(dialog.getByRole('alert')).toBeVisible();expect(commands).toHaveLength(1);
  const first=commands[0];expect(first).toMatchObject({sourceKind:'sponsors',sourceId:sponsorId,action:'send'});expect(first.operationId).toMatch(/^[a-f0-9-]{36}$/);

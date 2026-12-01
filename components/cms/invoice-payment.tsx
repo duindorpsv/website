@@ -4,6 +4,7 @@ import {useEffect,useRef,useState} from 'react';
 import {Dialog} from 'radix-ui';
 import {Copy,CreditCard,ExternalLink,RefreshCw,X} from 'lucide-react';
 import {useDialogFocusReturn} from './dialog-focus';
+import {useCMS} from './sponsor-workspace-provider';
 import {MolliePaymentStatus,type MollieStatusData} from './provider-delivery-status';
 import {money} from '@/lib/cms/sponsorship';
 import './invoice-payment.css';
@@ -14,7 +15,7 @@ const closed=new Set(['failed','canceled','expired']);
 
 
 export function InvoicePayment({sourceKind,sourceId,invoiceNumber,totalCents,onClose,onUpdated}:{sourceKind:'sponsors'|'donors';sourceId:string;invoiceNumber:string;totalCents:number;onClose:()=>void;onUpdated:()=>Promise<void>}){
- const focusReturn=useDialogFocusReturn(),[payment,setPayment]=useState<Payment|null>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false),[copied,setCopied]=useState(false);
+ const focusReturn=useDialogFocusReturn(),{can}=useCMS(),[payment,setPayment]=useState<Payment|null>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false),[copied,setCopied]=useState(false);
  const operation=useRef(crypto.randomUUID()),operationMode=useRef<'test'|'live'|null>(null),controller=useRef<AbortController|null>(null),locked=useRef(false),loadVersion=useRef(0);
  const params=new URLSearchParams({sourceKind,sourceId}).toString();
  async function load(signal?:AbortSignal){
@@ -52,7 +53,7 @@ export function InvoicePayment({sourceKind,sourceId,invoiceNumber,totalCents,onC
   {attempt&&<div className={`mip-status${paid?' paid':''}`} role="status"><MolliePaymentStatus attempt={attempt}/></div>}
   {attempt?.status==='expired'&&<p className="mip-note">Deze betaalpoging is verlopen. De factuur blijft open. Maak een nieuwe betaallink of verstuur bewust een nieuwe factuurmail. Een oude, rechtstreeks verstuurde betaallink wordt daardoor niet aangepast.</p>}
   {attempt?.checkoutUrl&&!paid&&!closed.has(attempt.status)&&attempt.status!=='review'&&<div className="mip-link"><label>Betaallink<input aria-label="Mollie-betaallink" readOnly value={attempt.checkoutUrl}/></label><div><a className="cms-button primary" href={attempt.checkoutUrl} target="_blank" rel="noreferrer">{attempt.mode==='test'?'Testbetaling openen':'Betaallink openen'} <ExternalLink size={14}/></a><button className="cms-button" type="button" onClick={async()=>{try{await navigator.clipboard.writeText(attempt.checkoutUrl!);setCopied(true);}catch{setError('Selecteer en kopieer de betaallink uit het veld.');}}}><Copy size={14}/>{copied?'Gekopieerd':'Link kopiëren'}</button></div></div>}
-  {payment&&!payment.enabled&&!attempt&&<div className="mip-note"><p>{payment.reason}</p><a href="/beheer?koppeling=mollie#instellingen" className="cms-button">Mollie instellen <ExternalLink size={13}/></a></div>}
+  {payment&&!payment.enabled&&<div className="mip-note" role="status"><p>{payment.reason||'De betaalroute is tijdelijk niet beschikbaar.'}</p>{can('settings')?<a href="/beheer?koppeling=mollie#instellingen" className="cms-button">Mollie-instellingen bekijken <ExternalLink size={13}/></a>:<small>Een beheerder kan de betaalinstellingen controleren.</small>}</div>}
   {error&&<p className="mip-error" role="alert">{error}</p>}
   <div className="mip-actions"><button className="cms-button" type="button" onClick={onClose}>Sluiten</button>{attempt?.providerId&&<button className="cms-button" type="button" disabled={busy} onClick={()=>void act(true)}><RefreshCw size={14}/>Betaalstatus controleren</button>}{canCreate&&<button className="cms-button primary" type="button" disabled={busy} onClick={()=>void act()}><CreditCard size={14}/>{busy?'Mollie wordt geraadpleegd…':attempt&&['prepared','uncertain'].includes(attempt.status)?'Dezelfde aanvraag herstellen':attempt?'Nieuwe betaallink maken':payment.mode==='test'?'Testbetaallink maken':'Betaallink maken'}</button>}</div>
   <p className="mip-help">De factuur wordt pas als betaald geregistreerd nadat Mollie de livebetaling heeft bevestigd. Je kunt de link kopiëren en zelf met de betaler delen.</p>
