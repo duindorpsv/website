@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {after,test} from 'node:test';
-import {createHash,randomUUID} from 'node:crypto';
+import {createHash,randomUUID,randomBytes} from 'node:crypto';
 import postgres from 'postgres';
 import {databaseOptions} from '../../lib/server/database-config';
 import {sqlClient,closeDb} from '../../db';
@@ -213,6 +213,7 @@ test('invoice mail freezes the Mollie request and PDF, retries safely and permit
   assert.equal(access.relrowsecurity,true);assert.equal(access.anon,false);assert.equal(access.authenticated,false);assert.equal(access.service,false);
   await assert.rejects(inspection.begin(async tx=>{await tx`set local role anon`;await tx`select capability from cms_invoice_payment_links`;}),(error:any)=>error.code==='42501');
   await assert.rejects(inspection`update cms_invoice_payment_links set capability=${'a'.repeat(43)} where id=${link.id}`,/onveranderlijk/);await assert.rejects(inspection`delete from cms_invoice_payment_links where id=${link.id}`,/bewaard/);
+  const cancelledSource=await donor(),cancelledIntent=await send(cancelledSource),[cancelledDelivery]=await sql`select snapshot_bytes from cms_invoice_mail_deliveries where id=${cancelledIntent.delivery.id}`,cancelledToken=new URL(JSON.parse(cancelledDelivery.snapshot_bytes).paymentUrl).hash.slice(6);
   const gets=providerGets,creates=createCalls;let authorizedGets=gets;
   const replacement=await actor('admin');
   await sql`update cms_memberships set active=false where user_id=${admin.id}`;
@@ -223,10 +224,13 @@ test('invoice mail freezes the Mollie request and PDF, retries safely and permit
    assert.notEqual(replacementToken,token);assert.equal((await paymentEntryGet(entryRequest(replacementToken))).status,200);assert.equal((await paymentEntryGet(entryRequest(token))).status,410,'A new authorized issuance never revives a former issuer link');
   }finally{await sql`update cms_memberships set active=true where user_id=${admin.id}`;}
   const [record]=await sql`select data from cms_sponsor_records where id=${source.sourceId}`;
-  await sql`update cms_sponsor_records set data=data||${sql.json({status:'cancelled'})}::jsonb where id=${source.sourceId}`;
-  try{const cancelled=await (await paymentEntryGet(entryRequest(token))).json();assert.equal(cancelled.invoice.status,'cancelled');assert.equal(cancelled.payment.canPay,false);assert.equal((await paymentEntryPost(entryRequest(token,true))).status,409);}finally{await sql`update cms_sponsor_records set data=${sql.json(record.data)} where id=${source.sourceId}`;}
-  await sql`update cms_sponsor_records set data=data||${sql.json({dueDate:'2026-12-28'})}::jsonb where id=${source.sourceId}`;
-  try{assert.equal((await paymentEntryGet(entryRequest(token))).status,410);}finally{await sql`update cms_sponsor_records set data=${sql.json(record.data)} where id=${source.sourceId}`;}
+  await sql`update cms_sponsor_records set data=data||${sql.json({status:'cancelled'})}::jsonb where id=${cancelledSource.sourceId}`;
+  const cancelled=await (await paymentEntryGet(entryRequest(cancelledToken))).json();assert.equal(cancelled.invoice.status,'cancelled');assert.equal(cancelled.payment.canPay,false);assert.equal((await paymentEntryPost(entryRequest(cancelledToken,true))).status,409);
+  await assert.rejects(sql`update cms_sponsor_records set data=data||${sql.json({dueDate:'2026-12-28'})}::jsonb where id=${source.sourceId}`,/onveranderlijk/);
+  const mismatched={id:randomUUID(),capability:randomBytes(32).toString('base64url')};
+  await sql`insert into cms_invoice_payment_links(id,source_kind,source_id,financial_hash,created_by,capability) values (${mismatched.id}::uuid,${source.sourceKind},${source.sourceId},${digest('mismatched-fixture-'+randomUUID())},${admin.id},${mismatched.capability})`;
+  const mismatchedToken=mismatched.id+'.'+mismatched.capability;assert.equal((await paymentEntryGet(entryRequest(mismatchedToken))).status,410);assert.equal((await paymentEntryPost(entryRequest(mismatchedToken,true))).status,410);
+  assert.deepEqual((await sql`select data from cms_sponsor_records where id=${source.sourceId}`)[0].data,record.data);const original=await (await paymentEntryGet(entryRequest(token))).json();assert.equal(original.invoice.status,'open');assert.equal(original.payment.canPay,true);await assertArchive(cancelledSource);
   await sql`update cms_invoice_payment_links set revoked_at=now() where id=${link.id}`;assert.equal((await paymentEntryGet(entryRequest(token))).status,410);assert.equal((await paymentEntryPost(entryRequest(token,true))).status,410);
   await assert.rejects(inspection`update cms_invoice_payment_links set revoked_at=null where id=${link.id}`,/onveranderlijk/);
   assert.equal(providerGets,authorizedGets,'Read-side, invalid and revoked requests never contact the provider');assert.equal(createCalls,creates);assert.equal((await sql`select count(*)::int as n from cms_audit where metadata::text like ${'%'+link.capability+'%'}`)[0].n,0);await assertArchive(source);
