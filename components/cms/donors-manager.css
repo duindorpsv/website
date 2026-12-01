@@ -19,4 +19,4 @@
 .dc-invoice-actions{order:1}
 .dc-manager>.dd-toast{z-index:109}
 
-.dc-table td{vertical-align:top}.dc-row-actions{display:flex;align-items:flex-start;flex-wrap:nowrap;gap:4px}.dc-table .pds-status{margin:0 0 0 5px;vertical-align:top}
+.dc-table td{vertical-align:top}.dc-row-actions{display:flex;align-items:flex-start;flex-wrap:nowrap;gap:4px}.dc-table .pds-status{margin:0 0 0 5px;vertical-align:top}.dc-table td:has(>.pds-status){white-space:nowrap}

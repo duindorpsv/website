@@ -34,6 +34,6 @@ test('paid invoice cannot start a second payment, including when paid between op
 
 test('missing capability makes no API call and a revoked capability cannot expose a payment',async({page})=>{
  let requests=0;await page.route(endpoint,async route=>{requests++;await route.fulfill({status:410,json:{code:'invoice-payment-link-invalid',message:'Ongeldige link'}});});
- await page.goto('/betaling/factuur');await expect(page.getByRole('alert')).toContainText('Vraag de club om een nieuwe factuurmail');expect(requests).toBe(0);
- await page.goto('/betaling/factuur#code='+token);await expect(page.getByRole('alert')).toContainText('Vraag de club om een nieuwe factuurmail');expect(requests).toBe(1);await expect(page.getByRole('button',{name:'Veilig betalen via Mollie',exact:true})).toHaveCount(0);
+ await page.goto('/betaling/factuur');await expect(page.getByRole('main').getByRole('alert')).toContainText('Vraag de club om een nieuwe factuurmail');expect(requests).toBe(0);
+ await page.goto('/betaling/factuur#code='+token);await expect(page.getByRole('main').getByRole('alert')).toContainText('Vraag de club om een nieuwe factuurmail');expect(requests).toBe(1);await expect(page.getByRole('button',{name:'Veilig betalen via Mollie',exact:true})).toHaveCount(0);
 });
