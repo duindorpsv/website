@@ -2,6 +2,7 @@ import {deliverSponsorConcept,markSponsorConceptExhausted} from './sponsor-conce
 import {deliverSponsorAgreementDelivery,markSponsorAgreementDeliveryExhausted} from './sponsor-agreement-composer';
 import {processSponsorEnquiry} from './sponsor-enquiries';
 import {deliverSponsorReminder} from './sponsor-reminders';
+import {deliverSponsorWeeklyReminder,markSponsorWeeklyReminderExhausted} from './sponsor-weekly-reminders';
 import {deliverSponsorDocumentMail,markSponsorDocumentMailExhausted} from './sponsor-document-mail';
 import {archiveSponsorAgreement} from './sponsor-files';
 import {deliverDonorInvoice} from './donor-invoices';
@@ -37,7 +38,7 @@ export async function runOnce(workerId = crypto.randomUUID(),progress:WorkerProg
     await storageReady();
     progress('claim');
     await sql `insert into cms_heartbeats(id,at) values ('worker',now()) on conflict(id) do update set at=now()`;
-    const claimed = await sql `update cms_jobs set status='processing',lease_owner=${workerId},lease_until=now()+interval '60 seconds',attempts=attempts+1 where id=(select id from cms_jobs where (status='pending' or (status='processing' and lease_until<now())) and run_at<=now() and attempts<max_attempts order by case when kind='auth-code-mail' then 0 when kind in ('publish','sponsor-final-pdf') then 1 when kind='sponsor-notification' then 3 else 2 end,run_at,id for update skip locked limit 1) returning *`;
+    const claimed = await sql `update cms_jobs set status='processing',lease_owner=${workerId},lease_until=now()+interval '60 seconds',attempts=attempts+1 where id=(select id from cms_jobs where (status='pending' or (status='processing' and lease_until<now())) and run_at<=now() and attempts<max_attempts order by case when kind='auth-code-mail' then 0 when kind in ('publish','sponsor-final-pdf') then 1 when kind in ('sponsor-notification','sponsor-weekly-reminder') then 3 else 2 end,run_at,id for update skip locked limit 1) returning *`;
     const job = claimed[0];
     if (!job)
         return false;
@@ -47,6 +48,7 @@ export async function runOnce(workerId = crypto.randomUUID(),progress:WorkerProg
     try {
         if(job.kind==='sponsor-enquiry')await processSponsorEnquiry(job.payload.submissionId);
         else if(job.kind==='sponsor-notification')await deliverSponsorReminder(job.payload.deliveryId,job.payload.reminderId);
+        else if(job.kind==='sponsor-weekly-reminder')await deliverSponsorWeeklyReminder(job.payload.deliveryId);
         else if(job.kind==='sponsor-concept-mail')await deliverSponsorConcept(job.payload.deliveryId);
         else if(job.kind==='sponsor-agreement-delivery-mail')await deliverSponsorAgreementDelivery(job.payload.deliveryId);
         else if(job.kind==='sponsor-document-mail')await deliverSponsorDocumentMail(job.payload.deliveryId);
@@ -136,6 +138,7 @@ export async function runOnce(workerId = crypto.randomUUID(),progress:WorkerProg
         if(permanent&&job.kind==='sponsor-concept-mail')await markSponsorConceptExhausted(job.payload.deliveryId,job.id);
         if(permanent&&job.kind==='sponsor-agreement-delivery-mail')await markSponsorAgreementDeliveryExhausted(job.payload.deliveryId,job.id);
         if(permanent&&job.kind==='sponsor-document-mail')await markSponsorDocumentMailExhausted(job.payload.deliveryId,job.id);
+        if(permanent&&job.kind==='sponsor-weekly-reminder')await markSponsorWeeklyReminderExhausted(job.payload.deliveryId,job.id);
         if (job.kind === 'submission-mail')
             await sql `update cms_submissions set delivery_status=${permanent ? 'failed' : 'retry'} where id=${job.payload.submissionId}`;
         if(permanent&&['news-analyze','news-import'].includes(job.kind))await failNewsJob(job.payload.sessionId,'De achtergrondtaak kon niet worden afgerond. Eerder opgeslagen berichten blijven behouden; probeer de mislukte geselecteerde berichten opnieuw.');

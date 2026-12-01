@@ -2,6 +2,7 @@ import {documentHeadingCss} from './document-typography';
 import { domainUid, domainMutation } from './domain-commands';
 import {reserveInvoiceNumbers} from './invoice-numbering';
 import {getSponsorContractYear,getSponsorRenewalContractYear} from './sponsor-contract-year';
+import {sponsorWeeklyActionReminderTemplateSchema} from './sponsor-weekly-template';
 import type { CmsState, CmsMember } from './types';
 import type { Sponsor, SponsorSignature, SponsorSigningParty, SponsorSigningChallenge, SponsorBusinessDetails, SponsorBusinessChangeRequest, SponsorContractTemplate, SponsorActivity, SponsorAgreement, SponsorContactRole, SponsorInvoice, SponsorItem, SponsorLine, SponsorMembership, SponsorPackage, SponsorProfile, SponsorProposal, SponsorProposalSnapshot, SponsorReminder, SponsorTask, SponsorTotals, SponsorshipState } from './sponsorship-types';
 import { DEFAULT_SPONSOR_PROPOSAL_TERMS, canonicalSponsorBusinessDetails, getSponsorBusinessDetails, getSponsorBusinessReadiness, createDefaultSponsorContractTemplate, validateSponsorContractTemplate, renderSponsorContractTemplate, getSponsorContractVariables, sponsorBusinessIdentity } from './sponsor-contracts';
@@ -398,7 +399,16 @@ export function appendVerifiedSponsorEmailLinkSignature(agreement: SponsorAgreem
     return signature;
 }
 function _recordSponsorManualPayment(state: CmsState, actorId: string, id: string, reference: string) { requireManager(state, actorId); const data = ensureSponsorship(state), invoice = data.invoices.find(i => i.id === id); ensure(invoice && invoice.status === 'open', 'Deze factuur staat niet meer open.'); ensure(reference.trim(), 'Vul een betalingskenmerk of toelichting in.'); invoice.status = 'paid'; invoice.paidAt = stamp(); invoice.paymentMethod = 'manual'; activity(data, actorId, invoice.sponsorId, 'invoice', 'Ontvangen betaling geregistreerd', invoice.number + ' · ' + reference.trim()); return invoice; }
-function _saveSponsorSettings(state: CmsState, actorId: string, value: SponsorshipState['settings']) { requireManager(state, actorId); ensure(emailValid(value.committeeEmail), 'Vul een geldig commissieadres in.'); ensure(value.reminderDays.every(n => Number.isInteger(n) && n >= 0 && n <= 365), 'Controleer de herinneringstermijnen.'); if(value.contractClubDetails){for(const field of ['legalName','address','companyNumber','representative','representativeFunction','email'] as const){const text=value.contractClubDetails[field];ensure(text===undefined||typeof text==='string'&&text.length<=500,'Controleer de verenigingsgegevens.');}ensure(!value.contractClubDetails.email||emailValid(value.contractClubDetails.email),'Vul een geldig verenigingsadres in.');}const data=ensureSponsorship(state),{invoiceNumbering:_numbering,...settings}=clone(value);data.settings = { ...settings, ...(data.settings.invoiceNumbering?{invoiceNumbering:clone(data.settings.invoiceNumbering)}:{}), mollieEnabled: false }; }
+function _saveSponsorSettings(state: CmsState, actorId: string, value: SponsorshipState['settings']) {
+ requireManager(state, actorId);
+ ensure(emailValid(value.committeeEmail), 'Vul een geldig commissieadres in.');
+ ensure(value.reminderDays.every(n => Number.isInteger(n) && n >= 0 && n <= 365), 'Controleer de herinneringstermijnen.');
+ if(value.weeklyActionReminderTemplate!==undefined)ensure(sponsorWeeklyActionReminderTemplateSchema.safeParse(value.weeklyActionReminderTemplate).success,'Controleer het e-mailtemplate voor de wekelijkse actieherinnering.');
+ if(value.contractClubDetails){for(const field of ['legalName','address','companyNumber','representative','representativeFunction','email'] as const){const text=value.contractClubDetails[field];ensure(text===undefined||typeof text==='string'&&text.length<=500,'Controleer de verenigingsgegevens.');}ensure(!value.contractClubDetails.email||emailValid(value.contractClubDetails.email),'Vul een geldig verenigingsadres in.');}
+ const data=ensureSponsorship(state),{invoiceNumbering:_numbering,...settings}=clone(value);
+ const weeklyActionReminderTemplate=value.weeklyActionReminderTemplate??data.settings.weeklyActionReminderTemplate;
+ data.settings={...settings,...(weeklyActionReminderTemplate?{weeklyActionReminderTemplate:clone(weeklyActionReminderTemplate)}:{}),...(data.settings.invoiceNumbering?{invoiceNumbering:clone(data.settings.invoiceNumbering)}:{}),mollieEnabled:false};
+}
 function _saveSponsorEvent(state: CmsState, actorId: string, value: SponsorshipState['events'][number]) { requireManager(state, actorId); ensure(value.title.trim() && Number.isFinite(Date.parse(value.date)) && Number.isInteger(value.capacity) && value.capacity >= 0, 'Controleer titel, datum en capaciteit.'); const data = ensureSponsorship(state), old = data.events.find(e => e.id === value.id); ensure(!value.capacity || !old || old.registrations.reduce((n, r) => n + r.guests, 0) <= value.capacity, 'Er zijn al meer inschrijvingen dan plaatsen.'); const next = { ...clone(value), registrations: old?.registrations || [] }; if (old)
     Object.assign(old, next);
 else

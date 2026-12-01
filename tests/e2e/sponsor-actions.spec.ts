@@ -82,7 +82,7 @@ test('search has one border and consistent adjacent icons remove a relation with
  const pair=proposalRow.locator('.cms-record-actions');
  await expect(pair.getByRole('button',{name:'Bewerken',exact:true})).toBeVisible();
  await expect(pair.getByRole('button',{name:'Verwijder concept '+proposal.name,exact:true})).toBeVisible();
- await tab(page,'Relaties');await remove.click();
+ await tab(page,'Relaties');await search.fill(name);await remove.click();
  const saved=page.waitForResponse(response=>response.url().includes('/api/cms/sponsor-workspace')&&response.request().method()==='POST');
  await page.getByRole('dialog').getByRole('button',{name:'Relatie geforceerd verwijderen',exact:true}).click();
  expect((await saved).status()).toBe(200);
