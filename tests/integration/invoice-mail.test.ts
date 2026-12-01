@@ -63,6 +63,13 @@ test('invoice mail freezes the Mollie request and PDF, retries safely and permit
  async function saveConfiguration(){await sql`insert into cms_records(id,module,title,draft) values ('site-mollie','mollieSettings','Fictieve factuurmailbetalingen',${sql.json(settings as any)}) on conflict(id) do update set draft=excluded.draft`;}
  await saveConfiguration();
  const admin=await actor('admin'),portal=await actor('sponsor');
+ t.beforeEach(async()=>{
+  // Independent cases share this synthetic admin and together exceed 20 mail
+  // intents in a minute. Isolate only its mail quota; production limits remain.
+  const key='invoice-mail:'+admin.id;
+  await sql`delete from cms_rate_limits where key=${key}`;
+  assert.equal((await sql`select key from cms_rate_limits where key=${key}`).length,0,'Each case starts with only its synthetic admin mail quota reset');
+ });
  const credential=resolveMollieCredential('live'),checkedAt=new Date().toISOString();
  settings.environments.live.credentialReference='MOLLIE_LIVE_TOKEN';
  settings.environments.live.catalog={source:'provider',organizationId:credential.binding.organizationId,bindingId:credential.binding.id,fetchedAt:checkedAt,profiles:[{id:'pfl_invoicefixture',name:'Fictief factuurprofiel',website:'https://example.invalid',status:'verified',canReceivePayments:true,mode:'live',readinessCheckedAt:checkedAt}],balances:[{id:'bal_invoicefixture',description:'Fictieve EUR-balans',currency:'EUR',status:'active',mode:'live'}],links:[{profileId:'pfl_invoicefixture',balanceId:'bal_invoicefixture',verifiedBy:'manual',verifiedAt:checkedAt,evidence:'Uitsluitend lokale provideradapter'}]};
