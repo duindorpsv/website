@@ -82,7 +82,7 @@ test('invoice mail confirms its accepted receipt before closing once, keeps fail
  await expect(dialog).toContainText(paymentReason);await expect(dialog).toContainText('Betaalpoging verlopen');
  await expect(dialog).not.toContainText('Stel Mollie in');await expect(dialog.getByRole('link',{name:'Mollie-instellingen bekijken',exact:true})).toBeVisible();
  await expect(dialog.getByRole('button',{name:'Factuur versturen',exact:true})).toBeDisabled();expect(commands).toHaveLength(0);
- settingsAllowed=false;await dialog.getByRole('button',{name:'Sluiten',exact:true}).click();
+ settingsAllowed=false;await dialog.locator('.mip-actions').getByRole('button',{name:'Sluiten',exact:true}).click();
  await page.reload();await page.getByRole('navigation',{name:'Sponsoring onderdelen'}).getByRole('button',{name:'Facturen',exact:false}).click();
  await page.getByRole('row').filter({hasText:sponsorInvoice.number}).getByRole('button',{name:'Factuur versturen',exact:true}).click();dialog=page.getByRole('dialog',{name:'Factuur versturen',exact:true});
  await expect(dialog).toContainText(paymentReason);await expect(dialog.getByRole('link',{name:'Mollie-instellingen bekijken',exact:true})).toHaveCount(0);await expect(dialog).toContainText('Een beheerder kan de betaalinstellingen controleren.');
