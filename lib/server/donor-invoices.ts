@@ -3,7 +3,7 @@ import {sqlClient} from '../../db';
 import type {DonorInvoice} from '../cms/sponsorship-types';
 import {donorInvoiceSchema} from '../cms/sponsorship-schema';
 import {buildDonorInvoicePdf,donorInvoiceSnapshot} from './donor-invoice-pdf';
-import {workspaceActor,freshActor,requireDonorRight,workspaceLocks,type WorkspaceActor} from './sponsor-access';
+import {workspaceActor,freshActor,requireDonorRight,donorRight,workspaceLocks,type WorkspaceActor} from './sponsor-access';
 import {actorPrincipal} from './permissions';
 import {digestText,sorted} from './sponsor-store';
 import {getObject,putObject} from './storage';
@@ -24,13 +24,13 @@ async function documentRow(tx:any,id:string){
  if(!parsed.success||digestText(row.snapshot_bytes)!==row.document_hash||JSON.stringify(sorted(snapshot))!==JSON.stringify(sorted(donorInvoiceSnapshot(parsed.data))))throw new CmsError('invoice-integrity','De vastgelegde factuur is gewijzigd.',409);
  return {...row,invoice:parsed.data};
 }
-async function authorizedDocument(actor:WorkspaceActor,id:string){return sqlClient().begin(async tx=>{const p=await freshActor(tx,actor);requireDonorRight(p);return documentRow(tx,id);});}
+async function authorizedDocument(actor:WorkspaceActor,id:string){return sqlClient().begin(async tx=>{const p=await freshActor(tx,actor);requireDonorRight(p);return {...await documentRow(tx,id),paymentAllowed:donorRight(p,'invoice')};});}
 export async function donorInvoiceDownload(request:Request,id:string){
  const actor=await workspaceActor(request.headers),file=await authorizedDocument(actor,id),archived=await getObject(file.storage_key);
  if(hash(archived)!==file.file_hash||archived.length!==Number(file.bytes))throw new CmsError('file-integrity','De gearchiveerde PDF kon niet worden gecontroleerd.',409);
- const paymentUrl=await invoicePaymentUrl(sqlClient(),{sourceKind:'donors',sourceId:id},file.invoice);
- const bytes=paymentUrl?await buildDonorInvoicePdf(file.invoice,{paymentUrl}):archived;
- const current=await workspaceActor(request.headers);if(current.p.id!==actor.p.id)throw new CmsError('forbidden','Je toegang is gewijzigd.',403);await authorizedDocument(current,id);
+ const paymentUrl=file.paymentAllowed?await invoicePaymentUrl(sqlClient(),{sourceKind:'donors',sourceId:id},file.invoice):undefined;
+ const bytes=paymentUrl?await buildDonorInvoicePdf(file.invoice,{paymentUrl,paymentBaseUrl:process.env.APP_BASE_URL}):archived;
+ const current=await workspaceActor(request.headers);if(current.p.id!==actor.p.id)throw new CmsError('forbidden','Je toegang is gewijzigd.',403);const checked=await authorizedDocument(current,id);if(paymentUrl&&!checked.paymentAllowed)throw new CmsError('forbidden','Je betaalrechten zijn gewijzigd. Open de factuur opnieuw.',403);
  const inline=new URL(request.url).searchParams.get('inline')==='1',name='Duindorp-SV-Donateursfactuur-'+file.invoice.number.replace(/[^a-zA-Z0-9._-]/g,'-')+'.pdf';
  return new Response(bytes as BodyInit,{headers:{'Content-Type':'application/pdf','Content-Disposition':`${inline?'inline':'attachment'}; filename="${name}"`,'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff','Content-Security-Policy':"sandbox; default-src 'none'"}});
 }

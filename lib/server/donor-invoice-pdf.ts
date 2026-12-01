@@ -10,12 +10,12 @@ export function donorInvoiceSnapshot(invoice:DonorInvoice){
  const {id,donorId,contributionId,number,issueDate,dueDate,issuer,recipient,lines,totals,totalCents,createdAt}=invoice;
  return {id,donorId,contributionId,number,issueDate,dueDate,issuer,recipient,lines,totals,totalCents,createdAt};
 }
-export type DonorInvoicePdfOptions={paymentUrl?:string};
+export type DonorInvoicePdfOptions={paymentUrl?:string;paymentBaseUrl?:string};
 /** A payment link is a delivery-time addition; it never changes the issued snapshot. */
 export async function buildDonorInvoicePdf(invoice:DonorInvoice,options:DonorInvoicePdfOptions={}){
  const calculated=calculateSponsorTotals(invoice.lines);
  if(JSON.stringify(sorted(calculated))!==JSON.stringify(sorted(invoice.totals))||calculated.totalCents!==invoice.totalCents||invoice.totalCents<=0||!invoice.issuer)throw new CmsError('invoice-integrity','De vastgelegde factuurbedragen of afzender kloppen niet.',409);
- const paymentUrl=invoice.status==='open'?validatedInvoicePaymentUrl(options.paymentUrl):undefined;
+ const paymentUrl=invoice.status==='open'?validatedInvoicePaymentUrl(options.paymentUrl,options.paymentBaseUrl):undefined;
  const [logo,body,bold,brush]=await Promise.all(['assets/logo.png','fonts/club-font-4.ttf','fonts/club-font-7.ttf','fonts/club-font-9.ttf'].map(file=>readFile(join(process.cwd(),'public',file))));
  const {jsPDF}=await import('jspdf'),doc=new jsPDF({unit:'mm',format:'a4',compress:true,putOnlyUsedFonts:true});
  for(const [style,file,bytes] of [['normal','donor-body.ttf',body],['bold','donor-bold.ttf',bold]] as const){doc.addFileToVFS(file,bytes.toString('base64'));doc.addFont(file,'ClubBody',style);}

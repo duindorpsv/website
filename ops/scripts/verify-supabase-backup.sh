@@ -31,7 +31,7 @@ docker run --rm -i --network none --read-only --entrypoint pg_restore postgres:1
 python3 - <<'PY'
 import json,pathlib
 listing=pathlib.Path('.runtime/database-backup-probe.list').read_text()
-private_history=['cms_sponsor_agreement_deliveries','cms_sponsor_concepts','cms_sponsor_documents','cms_sponsor_files','cms_sponsor_records','cms_sponsor_signatures','cms_sponsor_signing_challenges','cms_audit','auth_user']
+private_history=['cms_sponsor_agreement_deliveries','cms_sponsor_concepts','cms_sponsor_documents','cms_sponsor_files','cms_sponsor_records','cms_sponsor_signatures','cms_sponsor_signing_challenges','cms_invoice_payment_links','cms_audit','auth_user']
 board_tables=['cms_board_state','cms_board_operations','cms_board_private_notes','cms_board_revisions']
 expected=['TABLE DATA public cms_records','TABLE DATA auth users','TABLE DATA storage objects','TABLE DATA drizzle __drizzle_migrations',*["TABLE DATA public cms_archive_"+name for name in ['catalog','batches','media','contributions','revisions','relations']],*["TABLE DATA public "+name for name in private_history],*["TABLE DATA public "+name for name in board_tables]]
 if not all(name in listing for name in expected):

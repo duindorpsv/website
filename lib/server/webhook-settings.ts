@@ -5,17 +5,17 @@ import {resendEventTypes} from '../cms/resend-status';
 import {CmsError} from './errors';
 import {env} from './env';
 import {workspaceActor,freshActor} from './sponsor-access';
-import {canManageMollieServer,readMollieConfiguration} from './mollie-settings';
+import {readMollieConfiguration} from './mollie-settings';
 import {readMollieWebhookSummary} from './mollie-webhook-status';
 import {saveNewsletterResource} from './newsletter-workspace';
-import type {Principal} from './permissions';
+import {requireProviderAdmin} from './provider-admin';
 
 const signingSecret=z.string().regex(/^whsec_[A-Za-z0-9+/_-]{20,500}={0,2}$/).refine(value=>{
  const encoded=value.slice(6).replaceAll('-','+').replaceAll('_','/'),decoded=Buffer.from(encoded,'base64');
  return decoded.length>=16&&decoded.toString('base64').replace(/=+$/,'')===encoded.replace(/=+$/,'');
 },'Gebruik de geldige signing secret uit Resend.');
 const commandSchema=z.object({operationId:z.string().uuid(),action:z.literal('resend-secret'),expectedVersion:z.number().int().min(0),secret:signingSecret}).strict();
-function requireManage(p:Principal){if(!canManageMollieServer(p))throw new CmsError('forbidden','Voor webhooks zijn clubbrede instellingenrechten nodig.',403);}
+const requireManage=requireProviderAdmin;
 async function project(tx:any){
  const [provider]=await tx`select data,version from cms_newsletter_resources where id='newsletter-provider'`,[latest]=await tx`select max(received_at) as at from cms_resend_events`;
  const source=provider?.data?.webhookSecret?'backoffice':process.env.RESEND_WEBHOOK_SECRET?'environment':'none';
@@ -27,7 +27,8 @@ export async function readWebhookSettings(request:Request){
  return sqlClient().begin('isolation level repeatable read read only',async tx=>{requireManage(await freshActor(tx,actor));return project(tx);});
 }
 export async function commandWebhookSettings(request:Request,value:unknown){
- const input=commandSchema.parse(value),actor=await workspaceActor(request.headers);
+ const actor=await workspaceActor(request.headers);requireManage(actor.p);
+ const input=commandSchema.parse(value);
  const fingerprint=createHash('sha256').update(JSON.stringify({action:input.action,expectedVersion:input.expectedVersion,secret:input.secret})).digest('hex');
  return sqlClient().begin(async tx=>{
   const p=await freshActor(tx,actor);requireManage(p);

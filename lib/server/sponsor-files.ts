@@ -23,6 +23,7 @@ async function fileAccess(tx:any,p:Principal,sponsorId:string,kind:string){
  const okay=kind.startsWith('agreement')?roles.some(r=>r==='signer'||r==='billing'):kind==='invoice'?roles.includes('billing'):roles.includes('marketing');
  if(!okay)throw new CmsError('forbidden','Dit bestand is niet beschikbaar voor jouw account.',403);
 }
+function invoicePaymentAllowed(p:Principal){if(!sponsorStaff(p))return true;try{requireWrite(p,'sponsors','manage');return true;}catch(error){if(error instanceof CmsError&&error.status===403)return false;throw error;}}
 export async function sponsorUpload(request:Request,sponsorId:string){
  verifyOrigin(request);const actor=await workspaceActor(request.headers),p=actor.p;
  const sql=sqlClient();await fileAccess(sql,p,sponsorId,'material');if(sponsorStaff(p))requireWrite(p,'sponsors','create');
@@ -101,8 +102,8 @@ export async function sponsorInvoiceDownload(request:Request,id:string){
  if(!record)throw new CmsError('missing','Factuur niet gevonden.',404);await fileAccess(sqlClient(),actor.p,record.sponsor_id,'invoice');
  const store=await agreementContext(actor.p,record.data.agreementId),invoice=store.state.sponsorship!.invoices.find(i=>i.id===id),agreement=store.state.sponsorship!.agreements.find(a=>a.id===record.data.agreementId);
  if(!invoice||!agreement)throw new CmsError('missing','Factuur niet beschikbaar.',404);
- const paymentUrl=await invoicePaymentUrl(sqlClient(),{sourceKind:'sponsors',sourceId:id},invoice);
- const {buildSponsorInvoicePdf}=await import('../cms/sponsor-pdf'),bytes=await buildSponsorInvoicePdf(invoice,agreement,{assets:await pdfAssets(),paymentUrl});
- const current=await workspaceActor(request.headers);if(current.p.id!==actor.p.id)throw new CmsError('forbidden','Je toegang is gewijzigd.',403);await fileAccess(sqlClient(),current.p,record.sponsor_id,'invoice');
+ const paymentUrl=invoicePaymentAllowed(actor.p)?await invoicePaymentUrl(sqlClient(),{sourceKind:'sponsors',sourceId:id},invoice):undefined;
+ const {buildSponsorInvoicePdf}=await import('../cms/sponsor-pdf'),bytes=await buildSponsorInvoicePdf(invoice,agreement,{assets:await pdfAssets(),paymentUrl,paymentBaseUrl:process.env.APP_BASE_URL});
+ const current=await workspaceActor(request.headers);if(current.p.id!==actor.p.id)throw new CmsError('forbidden','Je toegang is gewijzigd.',403);await fileAccess(sqlClient(),current.p,record.sponsor_id,'invoice');if(paymentUrl&&!invoicePaymentAllowed(current.p))throw new CmsError('forbidden','Je betaalrechten zijn gewijzigd. Open de factuur opnieuw.',403);
  return new Response(bytes as BodyInit,{headers:{'Content-Type':'application/pdf','Content-Disposition':'attachment; filename="Duindorp-SV-Factuur.pdf"','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}});
 }

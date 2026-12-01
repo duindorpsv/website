@@ -11,7 +11,7 @@ assertLocalSupabaseTests();
 test.use({trace:'off',video:'off'});
 test.afterAll(closeDb);
 
-test('invoice mail: deliberate resend, stable network recovery, one request per double click and live-only payment mail',async({page})=>{
+test('invoice mail confirms its accepted receipt before closing once, keeps failed sends open and aborts on navigation',async({page})=>{
  test.setTimeout(120000);
  const email='invoice-ui-'+crypto.randomUUID()+'@example.invalid';
  const {user:account}=await getAuth().api.createUser({body:{email,name:'Fictieve factuurbeheerder voor browserproef',password:crypto.randomUUID()+crypto.randomUUID()}});
@@ -24,7 +24,7 @@ test('invoice mail: deliberate resend, stable network recovery, one request per 
  type Delivery={id:string;status:'queued'|'accepted'|'failed';recipient:string;createdAt:string;acceptedAt:string;error:string};
  const deliveries:{sponsors:Delivery[];donors:Delivery[]}={sponsors:[],donors:[]};
  const commands:{sourceKind:'sponsors'|'donors';sourceId:string;operationId:string;action:string;deliveryId?:string}[]=[];
- let rejectFirst=true,queuedReads=0,mode:'test'|'live'='live',failStatusAfterDonorPost=false;
+ let rejectFirst=true,queuedReads=0,mode:'test'|'live'='live',failStatusAfterDonorPost=false,nextOutcome:'accepted'|'failed'|'pending'='accepted',mailReads=0,retryQueued=false,failSponsorRead=false;
  await page.route('**/api/cms/sponsor-workspace?**',async route=>{
   const response=await route.fetch(),body=await response.json();
   if(response.ok()&&body.state?.sponsorship){
@@ -36,9 +36,11 @@ test('invoice mail: deliberate resend, stable network recovery, one request per 
  });
  await page.route('**/api/sponsorship/invoice-mail**',async route=>{
   if(route.request().method()==='GET'){
+   mailReads++;
    if(failStatusAfterDonorPost){failStatusAfterDonorPost=false;await route.abort('connectionreset');return;}
    const sourceKind=new URL(route.request().url()).searchParams.get('sourceKind') as 'sponsors'|'donors';
-   if(sourceKind==='sponsors'&&deliveries.sponsors.some(row=>row.status==='queued')&&++queuedReads>=2){deliveries.sponsors[0].status='accepted';deliveries.sponsors[0].acceptedAt=createdAt;}
+   if(sourceKind==='sponsors'&&failSponsorRead){failSponsorRead=false;await route.abort('connectionreset');return;}
+   if(deliveries[sourceKind].some(row=>row.status==='queued')&&++queuedReads>=2&&nextOutcome!=='pending'){const delivery=deliveries[sourceKind].find(row=>row.status==='queued')!;delivery.status=nextOutcome==='failed'?'failed':'accepted';delivery.acceptedAt=nextOutcome==='failed'?'':createdAt;delivery.error=nextOutcome==='failed'?'Fictieve tijdelijke verzendfout':'';}
    const invoice=sourceKind==='sponsors'?sponsorInvoice:donorInvoice;
    await route.fulfill({json:{ok:true,invoice:{number:invoice.number,status:invoice.status,totalCents:invoice.totalCents,recipient},payment:{enabled:true,mode,reason:'',attempt:null},deliveries:deliveries[sourceKind]}});return;
   }
@@ -47,11 +49,12 @@ test('invoice mail: deliberate resend, stable network recovery, one request per 
   let delivery:Delivery;
   if(command.action==='retry'){
    delivery=deliveries[command.sourceKind as 'sponsors'|'donors'].find(row=>row.id===command.deliveryId)!;
-   expect(delivery).toBeTruthy();delivery.status='accepted';delivery.error='';
+   expect(delivery).toBeTruthy();delivery.status=retryQueued?'queued':'accepted';delivery.error='';if(retryQueued){queuedReads=0;failSponsorRead=true;}
   }else{
-   delivery={id:crypto.randomUUID(),status:commands.length===2?'queued':'accepted',recipient,createdAt,acceptedAt:'',error:''};
+   delivery={id:crypto.randomUUID(),status:commands.length===2||nextOutcome!=='accepted'?'queued':'accepted',recipient,createdAt,acceptedAt:'',error:''};
    deliveries[command.sourceKind as 'sponsors'|'donors'].unshift(delivery);
   }
+  if(command.sourceKind==='sponsors'&&nextOutcome==='failed')failSponsorRead=true;
   if(command.sourceKind==='donors')failStatusAfterDonorPost=true;
   await route.fulfill({json:{ok:true,delivery}});
  });
@@ -78,42 +81,30 @@ test('invoice mail: deliberate resend, stable network recovery, one request per 
  await expect(dialog).toContainText('De verzending wordt verwerkt');
  await expect(dialog.getByRole('button',{name:'Verzending wordt verwerkt',exact:true})).toBeDisabled();
  expect(commands).toHaveLength(2);expect(commands[1]).toEqual(first);
- await expect(dialog.getByRole('button',{name:'Opnieuw versturen',exact:true})).toBeEnabled({timeout:10000});
+ await expect(dialog).toHaveCount(0,{timeout:10000});
+ const sponsorToast=page.locator('.sponsor-workspace-notice');await expect(sponsorToast).toHaveText(`Factuur ${sponsorInvoice.number} is verstuurd.`);await expect(sponsorToast).toHaveCount(1);
  expect(queuedReads).toBeGreaterThanOrEqual(2);
+ const sponsorRow=page.getByRole('row').filter({hasText:sponsorInvoice.number});
+ await sponsorRow.getByRole('button',{name:'Factuur versturen',exact:true}).click();dialog=page.getByRole('dialog',{name:'Factuur versturen',exact:true});
  await dialog.getByRole('button',{name:'Opnieuw versturen',exact:true}).evaluate(button=>{(button as HTMLButtonElement).click();(button as HTMLButtonElement).click();});
- await expect.poll(()=>commands.length).toBe(3);
- await expect(dialog.getByRole('button',{name:'Opnieuw versturen',exact:true})).toBeEnabled();
+ await expect.poll(()=>commands.length).toBe(3);await expect(dialog).toHaveCount(0);
  expect(commands[2]).toMatchObject({sourceKind:'sponsors',sourceId:sponsorId,action:'send'});expect(commands[2].operationId).not.toBe(first.operationId);
- const failed={id:crypto.randomUUID(),status:'failed' as const,recipient,createdAt,acceptedAt:'',error:'Fictieve tijdelijke verzendfout'};
- deliveries.sponsors.unshift(failed);await dialog.getByRole('button',{name:'Status verversen',exact:true}).click();
- await dialog.getByRole('button',{name:'Dezelfde verzending proberen',exact:true}).click();
- await expect.poll(()=>commands.length).toBe(4);expect(commands[3]).toMatchObject({action:'retry',deliveryId:failed.id,sourceKind:'sponsors',sourceId:sponsorId});
- await expect(dialog.getByRole('button',{name:'Opnieuw versturen',exact:true})).toBeEnabled();
- await dialog.locator('header').getByRole('button',{name:'Sluiten',exact:true}).click();
+ nextOutcome='failed';queuedReads=0;
+ await sponsorRow.getByRole('button',{name:'Factuur versturen',exact:true}).click();dialog=page.getByRole('dialog',{name:'Factuur versturen',exact:true});await dialog.getByRole('button',{name:'Opnieuw versturen',exact:true}).click();
+ await expect(dialog.getByRole('alert')).toContainText('De factuurmail is niet verstuurd',{timeout:10000});await expect(dialog).toBeVisible();expect(commands).toHaveLength(4);
+ const failed=deliveries.sponsors.find(row=>row.status==='failed')!;expect(failed).toBeTruthy();retryQueued=true;
+ await dialog.getByRole('button',{name:'Dezelfde verzending proberen',exact:true}).click();await expect.poll(()=>commands.length).toBe(5);expect(commands[4]).toMatchObject({action:'retry',deliveryId:failed.id,sourceKind:'sponsors',sourceId:sponsorId});await expect(dialog.getByRole('alert')).toContainText('De factuurmail is niet verstuurd',{timeout:15000});await expect(dialog.getByRole('button',{name:'Opnieuw versturen',exact:true})).toBeEnabled();await expect(dialog).toBeVisible();
+ retryQueued=false;nextOutcome='accepted';await dialog.getByRole('button',{name:'Dezelfde verzending proberen',exact:true}).click();await expect.poll(()=>commands.length).toBe(6);expect(commands[5]).toMatchObject({action:'retry',deliveryId:failed.id});await expect(dialog).toHaveCount(0);
  await page.getByRole('navigation',{name:'Clubbeheer'}).getByRole('button',{name:'Donateurs',exact:true}).click();
- await page.getByRole('navigation',{name:'Donateurs onderdelen'}).getByRole('button',{name:'Facturen',exact:false}).click();
- mode='test';
- await page.getByRole('row').filter({hasText:donorInvoice.number}).getByRole('button',{name:'Opnieuw versturen',exact:true}).click();
- dialog=page.getByRole('dialog');
- await expect(dialog.getByRole('button',{name:'Opnieuw versturen',exact:true})).toBeDisabled();
- await expect(dialog).toContainText('Er staat nu een testomgeving ingesteld');
- expect(commands).toHaveLength(4);
- mode='live';await dialog.getByRole('button',{name:'Status verversen',exact:true}).click();
- await expect(dialog.getByRole('button',{name:'Opnieuw versturen',exact:true})).toBeEnabled();
- await dialog.getByRole('button',{name:'Opnieuw versturen',exact:true}).click();
- await expect.poll(()=>commands.length).toBe(5);expect(commands[4]).toMatchObject({sourceKind:'donors',sourceId:donorId,action:'send'});
- await expect(dialog.getByRole('button',{name:'Opnieuw versturen',exact:true})).toBeEnabled();
- await expect(dialog.getByRole('alert')).toContainText('De verzendaanvraag is bevestigd');
- await expect(dialog.getByRole('button',{name:'Dezelfde aanvraag herstellen',exact:true})).toHaveCount(0);
- await dialog.getByRole('button',{name:'Status verversen',exact:true}).click();
- await page.setViewportSize({width:390,height:844});
- expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);
- await dialog.getByRole('button',{name:'Opnieuw versturen',exact:true}).scrollIntoViewIfNeeded();
- await expect(dialog.getByRole('button',{name:'Opnieuw versturen',exact:true})).toBeInViewport();
- mkdirSync('.runtime/sponsor-direct-signing',{recursive:true});
- await dialog.screenshot({path:'.runtime/sponsor-direct-signing/invoice-mail-ui-mobile.png',animations:'disabled'});
- donorInvoice.status='paid';await dialog.getByRole('button',{name:'Status verversen',exact:true}).click();
- await expect(dialog).toContainText('Deze factuur is betaald');
- await expect(dialog.getByRole('button',{name:'Opnieuw versturen',exact:true})).toBeDisabled();
- expect(commands).toHaveLength(5);
+ await page.getByRole('navigation',{name:'Donateurs onderdelen'}).getByRole('button',{name:'Facturen',exact:false}).click();mode='test';
+ const donorRow=page.getByRole('row').filter({hasText:donorInvoice.number});await donorRow.getByRole('button',{name:'Opnieuw versturen',exact:true}).click();dialog=page.getByRole('dialog',{name:'Factuur versturen',exact:true});
+ await expect(dialog.getByRole('button',{name:'Opnieuw versturen',exact:true})).toBeDisabled();await expect(dialog).toContainText('Er staat nu een testomgeving ingesteld');expect(commands).toHaveLength(6);
+ mode='live';await dialog.getByRole('button',{name:'Status verversen',exact:true}).click();await dialog.getByRole('button',{name:'Opnieuw versturen',exact:true}).click();
+ await expect.poll(()=>commands.length).toBe(7);expect(commands[6]).toMatchObject({sourceKind:'donors',sourceId:donorId,action:'send'});await expect(dialog).toHaveCount(0);await expect(page.locator('.sponsor-workspace-notice')).toHaveText(`Factuur ${donorInvoice.number} is verstuurd.`);await expect(page.locator('.sponsor-workspace-notice')).toHaveCount(1);
+ // The accepted POST is proof of sending even if a later GET would be unavailable.
+ failStatusAfterDonorPost=false;await donorRow.getByRole('button',{name:'Opnieuw versturen',exact:true}).click();dialog=page.getByRole('dialog',{name:'Factuur versturen',exact:true});
+ await page.setViewportSize({width:390,height:844});expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1)).toBe(true);await dialog.getByRole('button',{name:'Opnieuw versturen',exact:true}).scrollIntoViewIfNeeded();await expect(dialog.getByRole('button',{name:'Opnieuw versturen',exact:true})).toBeInViewport();mkdirSync('.runtime/sponsor-direct-signing',{recursive:true});await dialog.screenshot({path:'.runtime/sponsor-direct-signing/invoice-mail-ui-mobile.png',animations:'disabled'});
+ donorInvoice.status='paid';await dialog.getByRole('button',{name:'Status verversen',exact:true}).click();await expect(dialog).toContainText('Deze factuur is betaald');await expect(dialog.getByRole('button',{name:'Opnieuw versturen',exact:true})).toBeDisabled();expect(commands).toHaveLength(7);
+ donorInvoice.status='open';await dialog.getByRole('button',{name:'Status verversen',exact:true}).click();nextOutcome='pending';queuedReads=0;await dialog.getByRole('button',{name:'Opnieuw versturen',exact:true}).click();await expect(dialog).toContainText('De verzending wordt verwerkt');await expect(dialog).toBeVisible();expect(commands).toHaveLength(8);
+ await page.goto('/beheer#sponsoring');await page.reload();await expect(page.getByRole('navigation',{name:'Sponsoring onderdelen'})).toBeVisible();const readsAfterNavigation=mailReads;await page.waitForTimeout(2500);expect(mailReads).toBe(readsAfterNavigation);expect(commands).toHaveLength(8);
 });

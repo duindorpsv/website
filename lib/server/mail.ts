@@ -34,7 +34,7 @@ export function mailApiEndpoint(config=env()){
 export async function sendMail(input: z.infer<typeof message>) {
   const config = env();
   if (!config.RESEND_API_KEY || !config.MAIL_FROM) {
-    throw new CmsError('mail-unconfigured', 'E-mail wacht op Resend-configuratie.', 503);
+    throw new CmsError('mail-unconfigured', 'De e-mailkoppeling is nog niet ingesteld. Vraag een beheerder dit te controleren.', 503);
   }
   // Development and tests must explicitly choose a safe recipient before any API call.
   if (config.APP_ENV !== 'production' && !config.TEST_MAIL_TO) {
@@ -74,14 +74,14 @@ export async function sendMail(input: z.infer<typeof message>) {
       else await response.body?.cancel();
     } catch {
       // Provider/network errors can contain credentials or message content.
-      throw new MailProviderError('mail-unavailable', 'Resend is tijdelijk niet bereikbaar.',true,true);
+      throw new MailProviderError('mail-unavailable', 'De e-maildienst is tijdelijk niet bereikbaar.',true,true);
     } finally {
       // Bound request frequency across batches, notifications and subsequent jobs.
       await pause(600);
     }
     const receipt=z.object({id:z.string().uuid()});
     const valid=batch?z.object({data:z.array(receipt).length(messages.length)}).safeParse(accepted).success:receipt.safeParse(accepted).success;
-    if(response.status!==200||!valid)throw new MailProviderError('mail-rejected', 'Resend heeft de e-mail niet geaccepteerd.',response.status===429||response.status>=500||response.status===200,response.status===200||response.status>=500);
+    if(response.status!==200||!valid)throw new MailProviderError('mail-rejected', 'De e-maildienst heeft de e-mail niet geaccepteerd.',response.status===429||response.status>=500||response.status===200,response.status===200||response.status>=500);
     providerIds.push(...(batch?(accepted as {data:{id:string}[]}).data.map(item=>item.id):[(accepted as {id:string}).id]));
   }
   // API acceptance is not proof of delivery. Deduplication expires after 24 hours.

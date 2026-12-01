@@ -50,7 +50,7 @@ test('backoffice invoice links distinguish test payments and refresh a verified 
  expect((await sql`select data from cms_sponsor_records where id=${id}`)[0].data.status).toBe('open');
  mode='live';attempt=null;await page.setViewportSize({width:1440,height:1000});await page.evaluate(()=>window.dispatchEvent(new Event('focus')));
  await expect(dialog).toContainText('Liveomgeving');await dialog.getByRole('button',{name:'Betaallink maken',exact:true}).click();await expect(dialog.getByRole('link',{name:'Betaallink openen',exact:false})).toBeVisible();
- await dialog.getByRole('button',{name:'Betaalstatus controleren',exact:true}).click();await expect(dialog).toContainText('De factuur is bijgewerkt');await dialog.getByRole('button',{name:'Sluiten',exact:true}).first().click();await expect(row).toContainText('Betaald');
+ await dialog.getByRole('button',{name:'Betaalstatus controleren',exact:true}).click();await dialog.getByRole('button',{name:'Betaalstatus: Betaald',exact:true}).click();await expect(page.getByRole('dialog',{name:'Betaalstatus',exact:true})).toContainText('De factuur is bijgewerkt');await page.keyboard.press('Escape');await dialog.getByRole('button',{name:'Sluiten',exact:true}).first().click();await expect(row).toContainText('Betaald');
  expect(calls.filter(call=>!call.action)).toHaveLength(2);expect(calls.filter(call=>!call.action)[0].operationId).not.toBe(calls.filter(call=>!call.action)[1].operationId);expect(calls.filter(call=>call.action==='verify')).toHaveLength(2);
  await page.goto('/betaling');await expect(page.getByRole('heading',{name:'Bedankt voor je steun.'})).toBeVisible();await expect(page.locator('body')).not.toContainText(number);
 });

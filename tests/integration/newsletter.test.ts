@@ -13,12 +13,10 @@ import type {Principal} from '../../lib/server/permissions';
 assertLocalSupabaseTests();const sql=sqlClient();
 after(async()=>{await closeDb();});
 test('newsletter uses real shared transactions, provider HTTP, fenced worker deliveries, consent and signed events',async()=>{
- const tag=crypto.randomUUID().slice(0,8),actorId='newsletter-owner-'+tag,roleId='newsletter-role-'+tag;
+ const tag=crypto.randomUUID().slice(0,8),actorId='newsletter-owner-'+tag,roleId='admin';
  const actor:Principal={id:actorId,name:'Nieuwsbrief fixture',email:actorId+'@example.invalid',roleId,teamScoped:false,teams:[],departments:[],grants:[{module:'*',action:'*'}],mfa:false};
  await sql`insert into auth_user(id,name,email) values (${actorId},${actor.name},${actor.email})`;
- await sql`insert into cms_roles(id,name) values (${roleId},'Newsletter fixture')`;
  await sql`insert into cms_memberships(user_id,role_id) values (${actorId},${roleId})`;
- await sql`insert into cms_grants(role_id,module,action) values (${roleId},'*','*')`;
  const command=(action:string,rest:any={},who=actor)=>mutateNewsletter(who,{operationId:crypto.randomUUID(),action,...rest});
  const version=async(id:string)=>(await sql`select version from cms_newsletter_resources where id=${id}`)[0].version;
  const contactId='newsletter-contact-'+tag,email='newsletter-'+tag+'@example.org';

@@ -1,7 +1,8 @@
 import {connectNewsletterProvider} from './newsletter-provider';
 import {z} from 'zod';
 import {sqlClient} from '../../db';
-import {authorize,has,type Principal} from './permissions';
+import {authorize,has,actorPrincipal,type Principal} from './permissions';
+import {isProviderAdmin,requireProviderAdmin} from './provider-admin';
 import {CmsError} from './errors';
 import {env} from './env';
 import {createNewsletterSeed,createCampaign,resolveRecipients,validateCampaign,articleToBlock,captureCampaign,validNewsletterLink,newsletterImageUrl,validNewsletterImageUrl} from '../cms/newsletter';
@@ -37,7 +38,7 @@ export async function newsletterWorkspace(p:Principal){
  const [webhook]=await sql`select id from cms_newsletter_resources where id='newsletter-provider'`;
  const contactCount=data.contacts.length,subscribedCount=resolveRecipients({...data,audiences:[{id:'count-all',name:'',description:'',color:'#FFFFFF',mode:'manual',contactIds:data.contacts.map(c=>c.id),tags:[]}]},['count-all']).length;
  if(!manage){data.contacts=[];data.audiences=data.audiences.map(a=>({...a,contactIds:[]}));}
- return {newsletter:data,counts,audienceCounts,contactCount,subscribedCount,settingsVersion:settings?.version||0,permissions:{edit:has(p,'news','create')||has(p,'news','update'),publish:has(p,'news','publish'),manage},provider:{name:'Resend',configured:!!env().RESEND_API_KEY,webhookConfigured:!!(process.env.RESEND_WEBHOOK_SECRET||webhook)}};
+ return {newsletter:data,counts,audienceCounts,contactCount,subscribedCount,settingsVersion:settings?.version||0,permissions:{edit:has(p,'news','create')||has(p,'news','update'),publish:has(p,'news','publish'),manage,providerAdmin:isProviderAdmin(p)},provider:{name:isProviderAdmin(p)?'Resend':'E-mail',configured:!!env().RESEND_API_KEY,webhookConfigured:!!(process.env.RESEND_WEBHOOK_SECRET||webhook)}};
 }
 export async function saveNewsletterResource(tx:any,id:string,kind:string,data:unknown,version:number){
  const [existing]=await tx`select kind,version from cms_newsletter_resources where id=${id} for update`;
@@ -54,7 +55,7 @@ export function emailDocumentErrors(blocks:NewsletterCampaign['blocks']):string[
 export function newsletterPreflight(campaign:NewsletterCampaign,data:NewsletterState,requireRecipients=true){
  const config=env();
  const errors=validateCampaign(campaign,data).filter(error=>requireRecipients||!error.includes('doelgroep')&&!error.includes('ontvanger'));
- if(!config.RESEND_API_KEY||!config.MAIL_FROM)errors.push('Stel eerst Resend en het afzenderadres in via de bestaande GitHub-configuratie.');
+ if(!config.RESEND_API_KEY||!config.MAIL_FROM)errors.push('E-mail is nog niet ingericht. Vraag een beheerder om de verzendinstellingen te controleren.');
  if((campaign.snapshot||campaign).mailFrom&&(campaign.snapshot||campaign).mailFrom!==config.MAIL_FROM)errors.push('Het vastgelegde afzenderadres is veranderd. Maak een nieuwe editie met de huidige afzender.');
  errors.push(...emailDocumentErrors(campaign.blocks));if(renderNewsletterEmail(campaign,data.settings).length>195000)errors.push('Deze e-mail is te groot. Verkort de inhoud vóór verzending.');return {errors:[...new Set(errors)],recipientCount:resolveRecipients(data,campaign.audienceIds).length};
 }
@@ -64,11 +65,14 @@ async function enqueue(tx:any,kind:string,payload:any,operation:string,at=new Da
 }
 export async function mutateNewsletter(p:Principal,value:unknown){
  requireNewsletter(p);const input=inputSchema.parse(value),sql=sqlClient();
- if(['contact','audience','settings','webhook','connect','import'].includes(input.action))requireNewsletterManage(p);
+ const providerAction=input.action==='webhook'||input.action==='connect';
+ if(providerAction)requireProviderAdmin(p);
+ else if(['contact','audience','settings','import'].includes(input.action))requireNewsletterManage(p);
  else if(['test','schedule','send','cancel'].includes(input.action))requireNewsletter(p,'publish');
  else if(!['preflight','article'].includes(input.action))requireNewsletter(p,input.action==='create'||input.action==='duplicate'?'create':'update');
  return sql.begin(async tx=>{
   await tx`select pg_advisory_xact_lock(hashtextextended(${input.operationId},0))`;
+  if(providerAction)requireProviderAdmin(await actorPrincipal(p.id,tx));
   const [prior]=await tx`select response,actor_id from cms_operations where id=${input.operationId}`;if(prior){if(prior.actor_id!==p.id)throw new CmsError('forbidden','Deze actie is niet beschikbaar.',403);return prior.response;}
   let result:any={ok:true};const at=new Date().toISOString();
   if(input.action==='contact'){
@@ -92,11 +96,13 @@ export async function mutateNewsletter(p:Principal,value:unknown){
    result.version=await saveNewsletterResource(tx,'newsletter-settings','settings',settings,input.expectedVersion);
   }else if(input.action==='connect'){
    await tx`select pg_advisory_xact_lock(hashtextextended('newsletter-provider-setup',0))`;
+   requireProviderAdmin(await actorPrincipal(p.id,tx));
    const detail=await connectNewsletterProvider(),[row]=await tx`select version from cms_newsletter_resources where id='newsletter-provider' for update`;
    await saveNewsletterResource(tx,'newsletter-provider','provider',{webhookSecret:detail.signing_secret,webhookId:detail.id},row?.version||0);
   }else if(input.action==='webhook'){
    const {secret}=z.object({secret:z.string().regex(/^whsec_[A-Za-z0-9+/=_-]{20,500}$/)}).strict().parse(input.data);
    await tx`select pg_advisory_xact_lock(hashtextextended('newsletter-provider-setup',0))`;
+   requireProviderAdmin(await actorPrincipal(p.id,tx));
    const [row]=await tx`select data,version from cms_newsletter_resources where id='newsletter-provider' for update`;
    await saveNewsletterResource(tx,'newsletter-provider','provider',{...row?.data,webhookSecret:secret},row?.version||0);
   }else if(input.action==='import'){

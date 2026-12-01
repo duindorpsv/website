@@ -35,3 +35,10 @@
 .sb-modal .cms-button.is-destructive{color:#a43b3b;border-color:#e8baba;background:#fff4f4}
 .sb-modal .cms-button.is-destructive:hover{background:#fde7e7;border-color:#d78c8c}
 .sb-provider-status{display:flex;flex-direction:column;gap:6px;min-width:0;margin:6px 0}.sb-provider-status>span{min-width:0}.sb-provider-caption{display:block;color:#6b8197;font-size:9px!important;line-height:1.6!important}.sb-dossier-invoices{display:grid;gap:15px;margin-top:18px}.sb-dossier-invoices>div{border-top:1px solid #e0eaf3;padding-top:13px;min-width:0}.sb-dossier-invoices>div>strong,.sb-dossier-invoices>div>small{display:block;font-size:11px;line-height:1.8;overflow-wrap:anywhere}.sb-dossier-invoices>div>.cms-button{margin-top:7px}
+
+/* Keep list status and actions compact and aligned with the first line. */
+.sb-table td{vertical-align:top}.sb-row,.sb-compact-list>div{align-items:flex-start}.sb-action-cell,.sb-proposal-actions,.sb-task-controls{align-items:flex-start;flex-wrap:nowrap}.sb-provider-status{display:inline-flex;flex-direction:row;align-items:flex-start;flex-wrap:nowrap;gap:5px;margin:0 0 0 5px;vertical-align:top}.sb-provider-status:empty{display:none}.sb-provider-status .pds-status{margin:0}.sb-table td:has(>.sb-provider-status),.sb-table td:has(>.sb-badge){white-space:nowrap}.sb-dossier-invoices .cms-record-action{margin-top:7px}
+
+.sb-manager .sb-proposal-actions,.sc-history-rows>div{align-items:flex-start;flex-wrap:nowrap}.sb-row .sb-provider-status,.sb-modal .sb-provider-status{max-width:100%;overflow-x:auto}.sb-row .sb-provider-status{display:flex;margin:5px 0 0}.sb-dossier-invoices .sb-action-cell{justify-content:flex-start}
+
+:is(.sb-manager,.sb-modal) .cms-icon-button.cms-record-action.sb-fulfilment-check{border:1px solid #d6e4f1;border-radius:50%;background:#fff;color:#8aa2b9}:is(.sb-manager,.sb-modal) .cms-icon-button.cms-record-action.sb-fulfilment-check.done{border-color:#cce3d5;background:#eaf5ee;color:#4f8563}

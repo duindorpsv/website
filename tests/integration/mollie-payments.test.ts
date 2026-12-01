@@ -167,6 +167,9 @@ test('Mollie durable attempts: immutable snapshots, verified webhook settlement 
   // The production dependencies still reject an unconfigured saved route.
   const other=await fixture(false);await assert.rejects(createInvoicePayment(request,{...body,operationId:randomUUID(),sourceId:other.sourceId}));
   assert.equal((await sql`select id from cms_mollie_payment_attempts where source_id=${other.sourceId}`).length,0);
+  const changed=await fixture(false);let routeReads=0;
+  await assert.rejects(createInvoicePayment(request,{...body,operationId:randomUUID(),sourceId:changed.sourceId,expectedMode:'live'},{...runtime,resolveRoute:async()=>++routeReads===1?resolved:{...resolved,route:{...resolved.route,profile:{id:'pfl_changed_before_provider'}}},transport:async()=>{assert.fail('A changed route may not reach provider create');}}),(error:any)=>error.code==='payment-binding');
+  assert.equal((await sql`select status from cms_mollie_payment_attempts where source_id=${changed.sourceId}`)[0].status,'prepared');assert.equal(routeReads,2);
  });
  await t.test('verification fetches serialize and a settled attempt cannot regress on a later open status',async()=>{
   const c=await fixture();let concurrent=0,maximum=0,n=0;
