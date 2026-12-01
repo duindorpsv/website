@@ -2,3 +2,4 @@
 @media(max-width:520px){.iml-history li{flex-direction:column}.iml-recipient{align-items:flex-start;flex-direction:column;gap:2px}}
 
 .iml-payment{margin-top:20px;padding:13px;border:1px solid #dce8f3;border-radius:7px;background:#f6faff}
+.iml-history li{align-items:flex-start;flex-wrap:nowrap}.iml-history li>.cms-record-action{flex-shrink:0}

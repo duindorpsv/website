@@ -15,6 +15,9 @@ test('payment status distinguishes received callback from authenticated provider
 test('status projection refuses tampered payment snapshots',()=>{
  assert.throws(()=>safeMollieAttempt({...row,snapshot_bytes:'{"mode":"test"}'}),(error:any)=>error.code==='payment-integrity');
 });
+test('a source-wide financial review hides checkout even when the latest individual attempt is open',()=>{
+ const projected=safeMollieAttempt({...row,financial_review:true});assert.equal(projected.status,'review');assert.equal(projected.checkoutUrl,null);assert.equal(projected.errorCode,'financial-review-required');assert.equal(projected.providerStatus,'open');
+});
 test('callback URL always points to the application receiver even when base URL has a path',()=>{
  assert.equal(mollieWebhookUrl('https://club.example.invalid/path?query=yes'),'https://club.example.invalid/api/sponsorship/payments/webhook');
 });

@@ -8,6 +8,7 @@ import {validatedInvoicePaymentUrl} from '../../lib/cms/invoice-payment-link';
 import {calculateSponsorTotals} from '../../lib/cms/sponsorship';
 import type {DonorInvoice,SponsorInvoice} from '../../lib/cms/sponsorship-types';
 import {sponsorPdfFixture} from '../helpers/sponsor-pdf-fixture';
+import {randomUUID,randomBytes} from 'node:crypto';
 
 const paymentUrl='https://www.mollie.com/checkout/select-method/tr_FictitiousInvoice';
 const paymentLabel='Betaal deze factuur via Mollie';
@@ -48,6 +49,12 @@ test('donor delivery PDF adds a clickable link while its issued snapshot and arc
  const {donor}=fixture(),snapshot=JSON.stringify(donorInvoiceSnapshot(donor)),before=JSON.stringify(donor),original=await buildDonorInvoicePdf(donor),derived=await buildDonorInvoicePdf(donor,{paymentUrl});
  hasPaymentAnnotation(derived);assert.doesNotMatch(Buffer.from(original).toString('latin1'),/\/URI\b/);
  assert.equal(pdfText(derived).replace(paymentLabel+'\n',''),pdfText(original));assert.equal(JSON.stringify(donorInvoiceSnapshot(donor)),snapshot);assert.equal(JSON.stringify(donor),before);
+});
+test('new sponsor and donor PDFs preserve a durable first-party fragment link and reject an untrusted origin',async()=>{
+ const {agreement,sponsor,donor}=fixture(),pdfAssets=await assets(),paymentBaseUrl='https://club.example.invalid',url=paymentBaseUrl+'/betaling/factuur#code='+randomUUID()+'.'+randomBytes(32).toString('base64url'),before=JSON.stringify({agreement,sponsor,donor});
+ for(const bytes of [await buildSponsorInvoicePdf(sponsor,agreement,{assets:pdfAssets,paymentUrl:url,paymentBaseUrl}),await buildDonorInvoicePdf(donor,{paymentUrl:url,paymentBaseUrl})])hasPaymentAnnotation(bytes,url);
+ assert.equal(JSON.stringify({agreement,sponsor,donor}),before);
+ await assert.rejects(buildDonorInvoicePdf(donor,{paymentUrl:url,paymentBaseUrl:'https://other.example.invalid'}),/Mollie-betaallink/);
 });
 
 test('paid and cancelled invoices never contain payment links even when one is provided',async()=>{

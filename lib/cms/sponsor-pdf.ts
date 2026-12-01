@@ -6,7 +6,7 @@ import {validatedInvoicePaymentUrl} from './invoice-payment-link';
 
 /** The same renderer is used by the portal, backoffice and the downloadable example. */
 export type SponsorPdfAssets={logoPng:Uint8Array;bodyFont:Uint8Array;boldFont:Uint8Array;headingFont:Uint8Array;brushFont:Uint8Array};
-export type SponsorPdfOptions={assets?:SponsorPdfAssets;paymentUrl?:string};
+export type SponsorPdfOptions={assets?:SponsorPdfAssets;paymentUrl?:string;paymentBaseUrl?:string};
 /** Price presentation uses the captured agreement only; discounts retain their own labels. */
 export function sponsorPdfPricingRows(snapshot:SponsorProposalSnapshot):{label:string;amountCents:number}[]{
  const totals=snapshot.contract?.totals||calculateSponsorProposalTotals(snapshot),gross=snapshot.lines.reduce((sum,line)=>sum+line.quantity*line.unitPriceCents,0),setup=snapshot.lines.reduce((sum,line)=>sum+(line.setupCostCents||0),0),itemDiscount=snapshot.lines.reduce((sum,line)=>sum+(line.lineDiscountCents||0),0);
@@ -220,7 +220,7 @@ export async function downloadSponsorAgreementPdf(state:CmsState,actorId:string,
 
 export async function buildSponsorInvoicePdf(invoice:import('./sponsorship-types').SponsorInvoice,agreement:SponsorAgreement,options:SponsorPdfOptions={}){
  sponsorSnapshotBytes(agreement);assert(invoice.agreementId===agreement.id,'De factuur hoort niet bij deze overeenkomst.');
- const paymentUrl=invoice.status==='open'?validatedInvoicePaymentUrl(options.paymentUrl):undefined;
+ const paymentUrl=invoice.status==='open'?validatedInvoicePaymentUrl(options.paymentUrl,options.paymentBaseUrl):undefined;
  const assets=options.assets||await browserAssets(),{jsPDF}=await import('jspdf'),doc=new jsPDF({unit:'mm',format:'a4',compress:true,putOnlyUsedFonts:true});
  for(const [name,style,file,bytes] of [['ClubBody','normal','invoice-body.ttf',assets.bodyFont],['ClubBody','bold','invoice-bold.ttf',assets.boldFont],['ClubHeading','normal','permanent-marker.ttf',assets.brushFont]] as const){doc.addFileToVFS(file,base64(bytes));doc.addFont(file,name,style);}
  const total=invoice.totals||calculateSponsorTotals(invoice.lines,invoice.discountCents,invoice.packageDiscountCents||0,invoice.packageSurchargeCents||0);assert(total.totalCents===invoice.totalCents,'De vastgelegde factuurbedragen kloppen niet.');

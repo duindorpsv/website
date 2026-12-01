@@ -16,6 +16,18 @@ export const molliePaymentAttempts=pgTable('cms_mollie_payment_attempts',{
  check('cms_mollie_payment_attempts_status_check',sql`${t.status} in ('prepared','uncertain','open','pending','authorized','paid','failed','canceled','expired','review')`),
  check('cms_mollie_payment_attempts_provider_status_check',sql`${t.providerStatus} is null or ${t.providerStatus} in ('open','pending','authorized','paid','failed','canceled','expired')`),
 ]).enableRLS();
+// Dedicated random capabilities survive deployments and provider-key rotations.
+// They never appear in workspace DTOs, provider metadata, jobs or audit records.
+export const invoicePaymentLinks=pgTable('cms_invoice_payment_links',{
+ id:uuid('id').primaryKey(),sourceKind:text('source_kind').notNull(),sourceId:text('source_id').notNull().references(()=>sponsorRecords.id),
+ financialHash:text('financial_hash').notNull(),createdBy:text('created_by').notNull().references(()=>user.id),capability:text('capability').notNull(),
+ createdAt:timestamp('created_at',{withTimezone:true}).notNull().defaultNow(),revokedAt:timestamp('revoked_at',{withTimezone:true}),
+},t=>[
+ uniqueIndex('invoice_payment_link_source_issuer_idx').on(t.sourceKind,t.sourceId,t.financialHash,t.createdBy).where(sql`${t.revokedAt} is null`),
+ check('invoice_payment_link_source_check',sql`${t.sourceKind} in ('sponsors','donors') and length(${t.sourceId}) between 1 and 160`),
+ check('invoice_payment_link_hash_check',sql`${t.financialHash} ~ '^[a-f0-9]{64}$'`),
+ check('invoice_payment_link_capability_check',sql`${t.capability} ~ '^[A-Za-z0-9_-]{43}$'`),
+]).enableRLS();
 // Only the backend can read authenticated ciphertext. Retired keys reconcile
 // immutable attempts that were created before a key rotation.
 export const mollieCredentials=pgTable('cms_mollie_credentials',{
