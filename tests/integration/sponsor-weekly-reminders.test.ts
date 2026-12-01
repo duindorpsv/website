@@ -18,7 +18,7 @@ let sql=sqlClient();const inspection=postgres(process.env.MIGRATION_DATABASE_URL
 after(async()=>{await inspection.end();await closeDb();});
 
 test('weekly personal sponsor reminders keep a durable calendar slot, private note and exact retry intent',{timeout:120000},async t=>{
- const originalFetch=globalThis.fetch,requests:{key:string;body:string}[]=[],users:string[]=[],tasks:string[]=[],otherJobs:string[]=[];let reject=false;
+ const originalFetch=globalThis.fetch,requests:{key:string;body:string}[]=[],users:string[]=[],tasks:string[]=[],companyIds:string[]=[],otherJobs:string[]=[];let reject=false;
  globalThis.fetch=async(input,init)=>{
   if(String(input).startsWith(process.env.TEST_MAIL_API_URL!)&&init?.method==='POST'){
    requests.push({key:new Headers(init.headers).get('Idempotency-Key')!,body:String(init.body)});
@@ -29,6 +29,8 @@ test('weekly personal sponsor reminders keep a durable calendar slot, private no
  t.after(async()=>{
   globalThis.fetch=originalFetch;
   if(tasks.length)await sql`update cms_sponsor_records set data=jsonb_set(data,'{status}','"done"'::jsonb) where id in ${sql(tasks)}`;
+  if(companyIds.length)await sql`update cms_sponsor_companies set data=data||${sql.json({deletedAt:new Date().toISOString()})} where id in ${sql(companyIds)} and coalesce(data->>'deletedAt','')=''`;
+  if(users.length)await sql`update cms_memberships set active=false where user_id in ${sql(users)}`;
   if(users.length)await sql`update cms_jobs set status='cancelled',lease_owner=null,lease_until=null where kind='sponsor-weekly-reminder' and payload->>'deliveryId' in (select id::text from cms_sponsor_weekly_reminders where user_id in ${sql(users)})`;
   if(otherJobs.length)await sql`update cms_jobs set status='cancelled',lease_owner=null,lease_until=null where id in ${sql(otherJobs)}`;
  });
@@ -45,6 +47,7 @@ test('weekly personal sponsor reminders keep a durable calendar slot, private no
   const snapshot={name:'Fictieve bevestigde afspraak',sponsorName:company.name,sponsorAddress:'Teststraat 1',sponsorEmail:company.email,season:'2026–2027',startDate:'2026-08-01',endDate:'2035-07-31',paymentTerms:'',terms:'',lines:[],discountCents:0,capturedAt:now},bytes=JSON.stringify(snapshot),hash=digestText(bytes);
   const agreement:SponsorAgreement={id:agreementId,sponsorId,proposalId:randomUUID(),number:'WEEK-'+agreementId,version:1,status:'signed',snapshot,documentHash:hash,signatures:[],createdAt:now,signedAt:now};
   await sql`insert into cms_sponsor_companies(id,data) values (${sponsorId},${sql.json(company)})`;
+  companyIds.push(sponsorId);
   await sql`insert into cms_sponsor_records(id,kind,sponsor_id,data,snapshot_bytes) values (${agreementId},'agreements',${sponsorId},${sql.json(agreement)},${bytes})`;
   await sql`insert into cms_sponsor_documents(agreement_id,sponsor_id,snapshot_bytes,document_hash,document_version) values (${agreementId},${sponsorId},${bytes},${hash},1)`;
   const action:SponsorTask={id:randomUUID(),sponsorId,agreementId,title:'Fictief sponsorbord plaatsen',kind:'board',status:'open',ownerId:owner.id,dueDate:'2027-01-08',note:'Een interne notitie die niet in de e-mail hoort.',proofUrl:'',visibleToSponsor:true,createdAt:now,completedAt:''};
