@@ -1,17 +1,22 @@
 import {scheduleSponsorReminders} from '../lib/server/sponsor-reminders';
 import {scheduleSponsorWeeklyReminders} from '../lib/server/sponsor-weekly-reminders';
+import {refreshActiveMollieCatalog} from '../lib/server/mollie-catalog-refresh';
 import {runOnce,retain,cleanOrphans} from '../lib/server/worker';
 import {sqlClient} from '../db/index';
 import {scheduleSportlinkSync} from '../lib/server/sportlink-sync';
 import {ensureClubArchive} from '../lib/server/archive-seed';
 import {safeDatabaseCode} from '../lib/server/database-diagnostics';
 import {createWorkerWatchdog} from '../lib/server/worker-watchdog';
-let stopping=false,archiveInitialized=false,lastRetention=0,lastSportlink=0,lastSponsors=0,lastWeeklySponsors=0;const id=crypto.randomUUID();process.on('SIGTERM',()=>{stopping=true;});process.on('SIGINT',()=>{stopping=true;});
+let stopping=false,archiveInitialized=false,lastRetention=0,lastSportlink=0,lastSponsors=0,lastWeeklySponsors=0,lastMollieCatalog=0;const id=crypto.randomUUID();process.on('SIGTERM',()=>{stopping=true;});process.on('SIGINT',()=>{stopping=true;});
 const watchdog=createWorkerWatchdog();
 try{
  while(!stopping){
   try{
    if(!archiveInitialized){watchdog.progress('archive-initialization');await ensureClubArchive(()=>watchdog.progress('archive-initialization'));archiveInitialized=true;}
+   if(Date.now()-lastMollieCatalog>15*60000){
+    watchdog.progress('mollie-catalog-refresh');lastMollieCatalog=Date.now();
+    try{await refreshActiveMollieCatalog();}catch{console.error(JSON.stringify({code:'mollie-catalog-refresh-unavailable'}));}
+   }
    if(Date.now()-lastSportlink>60000){
     watchdog.progress('sportlink-scheduler');lastSportlink=Date.now();
     try{await scheduleSportlinkSync();}catch{console.error(JSON.stringify({code:'sportlink-scheduler-unavailable'}));}
