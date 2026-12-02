@@ -36,6 +36,7 @@ export async function workspaceRead(request:Request,portal=false){
   const read=portal?await tx`select reference_id from cms_sponsor_notification_reads where user_id=${p.id}`:[];
   const weeklyActionReminder=!portal&&q.mode==='sponsorship'?(await readPersonalSponsorWeeklyReminder(tx,p,store.state))??undefined:undefined;
   const abilities=Object.fromEntries(['users','people','directory','sponsors'].map(module=>[module,!p.teamScoped&&p.grants.some(g=>(g.module==='*'||g.module===module)&&(module==='users'?['*','manage']:['*','update','create','delete','publish','manage']).includes(g.action))]));
+  for(const action of ['create','update','delete'] as const)abilities['sponsors-'+action]=!portal&&(globalRight(p,'sponsors',action)||globalRight(p,'sponsors','manage'));
   if(q.mode==='donors')abilities.sponsors=sponsorStaff(p);
   abilities.settings=!portal&&canManageMollieServer(p);
   Object.assign(abilities,{'donors':donorRight(p),'donors-manage':donorRight(p,'manage'),'donors-invoice':donorRight(p,'invoice'),'donors-settings':donorRight(p,'settings')});

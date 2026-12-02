@@ -152,6 +152,7 @@ function _saveSponsorProposal(state:CmsState,actorId:string,value:SponsorProposa
  ensure(!old?.deletedAt&&!value.deletedAt,'Dit concept is verwijderd. Maak een nieuw concept.');
  ensure(!old||old.sponsorId===value.sponsorId,'De sponsor van een bestaand concept kan niet worden gewijzigd.');
  ensure(!data.agreements.some(row=>row.proposalId===value.id),'Voor dit concept bestaat al een vastgelegde overeenkomst.');
+ for(const field of ['sourceProposalId','sourceAgreementId','revisionNumber','supersededByProposalId','withdrawnAt'] as const)ensure(value[field]===old?.[field],'De herkomst van een documentversie kan niet worden gewijzigd. Maak een herziening via het potloodicoon.');
  ensure(value.documentKind===undefined||value.documentKind==='proposal'||value.documentKind==='agreement','Kies een geldig documenttype.');
  ensure(value.status==='draft'&&!value.snapshot,'Bewaar alleen een concept via deze actie.');validateProposal(data,value);
  const next={...clone(value),createdAt:old?.createdAt||value.createdAt||stamp(),updatedAt:stamp()};assign(data.proposals,next);return clone(next);
@@ -161,7 +162,64 @@ function _deleteSponsorDraft(state:CmsState,actorId:string,id:string){
  ensure(proposal&&proposal.status==='draft'&&!proposal.deletedAt,'Kies een bewerkbaar concept om te verwijderen.');
  ensure(!data.agreements.some(row=>row.proposalId===id),'Een vastgelegde overeenkomst kan niet via een concept worden verwijderd.');
  proposal.deletedAt=stamp();proposal.updatedAt=proposal.deletedAt;
+ // A discarded revision must not strand its retired source. Clear only its
+ // own current pointer; the deleted draft and any sent concept PDFs stay put.
+ const sourceProposal=data.proposals.find(row=>row.id===proposal.sourceProposalId&&row.sponsorId===proposal.sponsorId&&row.status==='withdrawn'&&row.supersededByProposalId===id);
+ if(sourceProposal){delete sourceProposal.supersededByProposalId;sourceProposal.updatedAt=proposal.deletedAt;}
+ const sourceAgreement=data.agreements.find(row=>row.id===proposal.sourceAgreementId&&row.sponsorId===proposal.sponsorId&&row.status==='cancelled'&&row.supersededByProposalId===id);
+ if(sourceAgreement)delete sourceAgreement.supersededByProposalId;
  activity(data,actorId,proposal.sponsorId,'proposal',proposal.documentKind==='agreement'?'Conceptovereenkomst verwijderd':'Conceptvoorstel verwijderd',`${proposal.name} · eerdere verzendversies blijven bewaard.`,true);return clone(proposal);
+}
+
+/** A sent document is withdrawn, never rewritten. Its detached successor can be edited. */
+function revisionDraft(data:SponsorshipState,actorId:string,source:SponsorProposal|SponsorAgreement,snapshot:SponsorProposalSnapshot,agreement?:SponsorAgreement):SponsorProposal{
+ ensure(!source.supersededByProposalId,'Voor dit document is al een herziening gemaakt. Open het bestaande herzieningsconcept.');
+ const original=agreement?data.proposals.find(row=>row.id===agreement.proposalId):source as SponsorProposal,time=stamp();
+ const previousVersions=data.proposals.filter(row=>agreement?row.sourceAgreementId===agreement.id:row.sourceProposalId===original?.id&&!row.sourceAgreementId).map(row=>row.revisionNumber||1);
+ const draft:SponsorProposal={id:uid('sp-proposal'),sponsorId:source.sponsorId,documentKind:agreement?'agreement':original?.documentKind||'proposal',templateId:snapshot.contract?.templateId||original?.templateId,
+  name:snapshot.name,packageId:original?.packageId||'',season:snapshot.season,startDate:snapshot.startDate,endDate:snapshot.endDate,paymentTerms:snapshot.paymentTerms,terms:snapshot.terms,
+  lines:clone(snapshot.lines),discountCents:snapshot.discountCents,...(snapshot.packageDiscountCents!==undefined?{packageDiscountCents:snapshot.packageDiscountCents}:{}),...(snapshot.packageSurchargeCents!==undefined?{packageSurchargeCents:snapshot.packageSurchargeCents}:{}),
+  sourceProposalId:original?.id,...(agreement?{sourceAgreementId:agreement.id}:{}),revisionNumber:Math.max(agreement?.version||original?.revisionNumber||1,...previousVersions)+1,status:'draft',reservedUntil:'',createdAt:time,updatedAt:time};
+ source.supersededByProposalId=draft.id;data.proposals.unshift(draft);
+ activity(data,actorId,draft.sponsorId,agreement?'agreement':'proposal','Herzieningsconcept aangemaakt',`${agreement?.number||snapshot.name} · versie ${draft.revisionNumber} · de eerdere versie is ingetrokken.`,true);
+ return clone(draft);
+}
+function assertUnsignedAgreement(data:SponsorshipState,agreement:SponsorAgreement|undefined):asserts agreement is SponsorAgreement{
+ ensure(agreement&&['awaiting-signature','cancelled'].includes(agreement.status)&&!agreement.signatures.length&&!agreement.signedAt,'Een overeenkomst met een handtekening kan niet worden aangepast of ingetrokken.');
+ ensure(!data.invoices.some(row=>row.agreementId===agreement.id)&&!data.tasks.some(row=>row.agreementId===agreement.id),'Een overeenkomst met facturen of uitvoeringsafspraken kan niet worden ingetrokken.');
+ sponsorSnapshotBytes(agreement);
+}
+function _cancelSponsorAgreement(state:CmsState,actorId:string,id:string){
+ requireManager(state,actorId);const data=ensureSponsorship(state),agreement=data.agreements.find(row=>row.id===id);assertUnsignedAgreement(data,agreement);
+ ensure(agreement.status==='awaiting-signature','Deze overeenkomst is al ingetrokken.');
+ ensure(!agreement.supersededByProposalId,'Voor deze overeenkomst is al een herziening gemaakt.');
+ agreement.status='cancelled';agreement.cancelledAt=stamp();for(const challenge of data.signingChallenges||[])if(challenge.agreementId===id&&challenge.status==='pending')challenge.status='revoked';
+ activity(data,actorId,agreement.sponsorId,'agreement','Overeenkomst ingetrokken',`${agreement.number} · de eerdere ondertekenlink is niet meer geldig.`,true);
+ return clone(agreement);
+}
+function _reviseSponsorAgreement(state:CmsState,actorId:string,id:string){
+ requireManager(state,actorId);const data=ensureSponsorship(state),agreement=data.agreements.find(row=>row.id===id);assertUnsignedAgreement(data,agreement);
+ ensure(!agreement.supersededByProposalId,'Voor deze overeenkomst is al een herziening gemaakt. Open het bestaande herzieningsconcept.');
+ if(agreement.status!=='cancelled')_cancelSponsorAgreement(state,actorId,id);return revisionDraft(data,actorId,agreement,agreement.snapshot,agreement);
+}
+function _withdrawSponsorProposal(state:CmsState,actorId:string,id:string){
+ requireManager(state,actorId);const data=ensureSponsorship(state),proposal=data.proposals.find(row=>row.id===id);
+ ensure(proposal&&!proposal.deletedAt&&['sent','accepted'].includes(proposal.status)&&proposal.snapshot,'Kies een verstuurd voorstel om in te trekken.');
+ ensure(!proposal.supersededByProposalId,'Voor dit voorstel is al een herziening gemaakt.');
+ ensure(!data.agreements.some(row=>row.proposalId===id),'Trek de vastgelegde overeenkomst in via Overeenkomsten.');
+ proposal.status='withdrawn';proposal.withdrawnAt=stamp();proposal.updatedAt=proposal.withdrawnAt;proposal.reservedUntil='';
+ activity(data,actorId,proposal.sponsorId,'proposal','Voorstel ingetrokken',`${proposal.snapshot.name} · de reservering is vrijgegeven en het voorstel kan niet meer worden geaccepteerd.`,true);
+ return clone(proposal);
+}
+function _reviseSponsorProposal(state:CmsState,actorId:string,id:string){
+ requireManager(state,actorId);const data=ensureSponsorship(state),proposal=data.proposals.find(row=>row.id===id);
+ ensure(proposal&&!proposal.deletedAt,'Dit voorstel bestaat niet meer.');
+ // Older formal sends leave their source proposal converted. Route its pencil
+ // to the actual unsigned agreement, using the same atomic safeguards.
+ if(proposal.status==='converted'){const agreement=data.agreements.find(row=>row.proposalId===id&&row.status!=='cancelled')||data.agreements.find(row=>row.proposalId===id);ensure(agreement,'De vastgelegde overeenkomst ontbreekt.');return _reviseSponsorAgreement(state,actorId,agreement.id);}
+ ensure(proposal.snapshot,'Dit voorstel heeft nog geen vastgelegde verzendversie.');
+ ensure(['sent','accepted','withdrawn'].includes(proposal.status)&&!data.agreements.some(row=>row.proposalId===id),'Kies een verstuurd of ingetrokken voorstel zonder vastgelegde overeenkomst.');
+ if(proposal.status!=='withdrawn')_withdrawSponsorProposal(state,actorId,id);return revisionDraft(data,actorId,proposal,proposal.snapshot);
 }
 
 type SponsorReservation={startDate:string;endDate:string;quantity:number};
@@ -200,14 +258,14 @@ export function getSponsorAgreementDraftSource(state:CmsState,actorId:string,pro
   validateProposal(data,{...proposal,...captured,packageDiscountCents:captured.packageDiscountCents,packageSurchargeCents:captured.packageSurchargeCents});
   snapshot=clone(captured);
  }
- return {proposalId:proposal.id,sponsorId:proposal.sponsorId,version:1,snapshot,documentHash:sha256(JSON.stringify(snapshot))};
+ return {proposalId:proposal.id,sponsorId:proposal.sponsorId,version:proposal.revisionNumber||1,snapshot,documentHash:sha256(JSON.stringify(snapshot))};
 }
 function nextAgreementNumber(data:SponsorshipState){const calendarYear=new Date().getFullYear(),prefix=`DSV-${calendarYear}-`,next=Math.max(0,...data.agreements.filter(row=>row.number.startsWith(prefix)).map(row=>Number(row.number.slice(prefix.length))).filter(Number.isSafeInteger))+1;return `${prefix}${String(next).padStart(3,'0')}`;}
 /** Formal creation is delayed until the send transaction; drafts can bypass concept delivery. */
 function _createSponsorAgreementFromDraft(state:CmsState,actorId:string,proposalId:string,expectedHash?:string){
  const source=getSponsorAgreementDraftSource(state,actorId,proposalId);ensure(!expectedHash||source.documentHash===expectedHash,'Het document is gewijzigd. Bekijk eerst de nieuwste versie.');
  const data=ensureSponsorship(state),proposal=data.proposals.find(row=>row.id===proposalId)!;
- const agreement:SponsorAgreement={id:uid('sp-agreement'),signingMode:'dual-email-otp',sponsorId:source.sponsorId,proposalId,number:nextAgreementNumber(data),version:source.version,status:'awaiting-signature',snapshot:clone(source.snapshot),documentHash:source.documentHash,snapshotBytes:JSON.stringify(source.snapshot),hashFormat:'json-utf8-v1',signatures:[],createdAt:stamp(),signedAt:''};
+ const agreement:SponsorAgreement={...(proposal.sourceProposalId?{sourceProposalId:proposal.sourceProposalId}:{}),...(proposal.sourceAgreementId?{sourceAgreementId:proposal.sourceAgreementId}:{}),id:uid('sp-agreement'),signingMode:'dual-email-otp',sponsorId:source.sponsorId,proposalId,number:nextAgreementNumber(data),version:source.version,status:'awaiting-signature',snapshot:clone(source.snapshot),documentHash:source.documentHash,snapshotBytes:JSON.stringify(source.snapshot),hashFormat:'json-utf8-v1',signatures:[],createdAt:stamp(),signedAt:''};
  data.agreements.unshift(agreement);proposal.snapshot=clone(source.snapshot);proposal.status='converted';proposal.updatedAt=stamp();proposal.reservedUntil='';getSponsor(data,proposal.sponsorId).stage='proposal';
  activity(data,actorId,proposal.sponsorId,'agreement','Overeenkomst klaar voor ondertekening',`${agreement.number} · versie ${agreement.version}`);return agreement;
 }
@@ -426,6 +484,10 @@ export const saveSponsorItem = (...args: Parameters<typeof _saveSponsorItem>): R
 export const saveSponsorPackage = (...args: Parameters<typeof _saveSponsorPackage>): ReturnType<typeof _saveSponsorPackage> => domainMutation('saveSponsorPackage', args, () => _saveSponsorPackage(...args));
 export const createSponsorProposal = (...args: Parameters<typeof _createSponsorProposal>): ReturnType<typeof _createSponsorProposal> => domainMutation('createSponsorProposal', args, () => _createSponsorProposal(...args));
 export const deleteSponsorDraft=(...args:Parameters<typeof _deleteSponsorDraft>):ReturnType<typeof _deleteSponsorDraft>=>domainMutation('deleteSponsorDraft',args,()=>_deleteSponsorDraft(...args));
+export const reviseSponsorProposal=(...args:Parameters<typeof _reviseSponsorProposal>):ReturnType<typeof _reviseSponsorProposal>=>domainMutation('reviseSponsorProposal',args,()=>_reviseSponsorProposal(...args));
+export const reviseSponsorAgreement=(...args:Parameters<typeof _reviseSponsorAgreement>):ReturnType<typeof _reviseSponsorAgreement>=>domainMutation('reviseSponsorAgreement',args,()=>_reviseSponsorAgreement(...args));
+export const withdrawSponsorProposal=(...args:Parameters<typeof _withdrawSponsorProposal>):ReturnType<typeof _withdrawSponsorProposal>=>domainMutation('withdrawSponsorProposal',args,()=>_withdrawSponsorProposal(...args));
+export const cancelSponsorAgreement=(...args:Parameters<typeof _cancelSponsorAgreement>):ReturnType<typeof _cancelSponsorAgreement>=>domainMutation('cancelSponsorAgreement',args,()=>_cancelSponsorAgreement(...args));
 export const createSponsorAgreementFromDraft=(...args:Parameters<typeof _createSponsorAgreementFromDraft>):ReturnType<typeof _createSponsorAgreementFromDraft>=>domainMutation('createSponsorAgreementFromDraft',args,()=>_createSponsorAgreementFromDraft(...args));
 export const saveSponsorProposal = (...args: Parameters<typeof _saveSponsorProposal>): ReturnType<typeof _saveSponsorProposal> => domainMutation('saveSponsorProposal', args, () => _saveSponsorProposal(...args));
 export const sendSponsorProposal = (...args: Parameters<typeof _sendSponsorProposal>): ReturnType<typeof _sendSponsorProposal> => domainMutation('sendSponsorProposal', args, () => _sendSponsorProposal(...args));

@@ -24,7 +24,7 @@ import {checkSponsorLogoReference,claimSponsorLogoUploads} from './sponsor-logos
 const portalCommands=new Set(['acceptSponsorProposal','requestSponsorBusinessChange','requestSponsorProfile','saveSponsorMaterial','registerSponsorEvent','cancelSponsorEvent','requestDirectoryGuardian','requestSponsorSigningCode','trySignSponsorAgreement']);
 const donorCommands=new Set(['saveDonor','saveDonorContribution','issueDonorInvoice','markDonorInvoicePaid','cancelDonorInvoice','sendDonorInvoice']);
 const documentMailCommands=new Set(['sendSponsorProposal','createSponsorAgreement','sendSponsorDocumentEmail']);
-const draftCommands=new Set(['saveSponsorProposal','deleteSponsorDraft','deleteSponsor']);
+const draftCommands=new Set(['saveSponsorProposal','deleteSponsorDraft','deleteSponsor','reviseSponsorProposal','reviseSponsorAgreement','withdrawSponsorProposal','cancelSponsorAgreement']);
 const directoryCommands=new Set(['saveDirectoryPerson','bindDirectoryAccount','setDirectoryAccountActive','createDirectoryInvitation','revokeDirectoryInvitation','saveDirectoryGuardian','approveDirectoryGuardian','saveDirectoryAssignment','removeDirectoryAssignment','importDirectoryPeople']);
 type PreparedMail={to:string;subject:string;text:string;id:string;kind:'invitation'|'signature';link?:{label:string;href:string}};
 const failOtp=()=>new CmsError('otp-invalid','De ondertekeningscode is ongeldig of verlopen. Vraag zo nodig een nieuwe code aan.',422);
@@ -32,7 +32,7 @@ function asError(error:unknown):never{if(error instanceof CmsError)throw error;t
 function commandAction(name:string,args:any[],before?:DomainStore):'create'|'update'|'delete'|'publish'|'manage'{
  if(['tryCountersignSponsorAgreement','saveSponsorSettings'].includes(name)||name==='requestSponsorSigningCode'&&args[1]==='club')return 'manage';
  if(name==='approveSponsorProfile')return 'publish';
- if(['removeDirectoryAssignment','revokeDirectoryInvitation','removeSponsorMembership','removeSponsorContractTemplate','deleteSponsorDraft','deleteSponsor'].includes(name))return 'delete';
+ if(['removeDirectoryAssignment','revokeDirectoryInvitation','removeSponsorMembership','removeSponsorContractTemplate','deleteSponsorDraft','deleteSponsor','withdrawSponsorProposal','cancelSponsorAgreement'].includes(name))return 'delete';
  if(name==='saveDirectoryPerson')return before?.people.has(args[0].person.id)?'update':'create';
  if(name==='saveSponsor')return before?.state.sponsorship!.sponsors.some(value=>value.id===args[0].id)?'update':'create';
  if(name==='saveDirectoryAssignment')return before?.state.directory!.assignments.some(value=>value.id===args[0].id)?'update':'create';
@@ -47,6 +47,7 @@ function checkCommandRight(p:WorkspaceActor['p'],mode:string,name:string,args:an
  if(name==='saveInvoiceNumberingSettings'){if(mode==='portal')throw new CmsError('forbidden','Deze handeling is niet beschikbaar in het portaal.',403);if(args[0]?.donors)requireDonorRight(p,'settings');if(args[0]?.sponsors)requireWrite(p,'sponsors','manage');return;}
  if(documentMailCommands.has(name))requireWrite(p,'sponsors','update');
  if(mode==='portal'){if(!portalCommands.has(name))throw new CmsError('forbidden','Deze handeling is niet beschikbaar in het portaal.',403);return;}
+ if(['reviseSponsorProposal','reviseSponsorAgreement'].includes(name)){requireWrite(p,'sponsors','update');requireWrite(p,'sponsors','create');return;}
  if(portalCommands.has(name)&&!['requestSponsorSigningCode'].includes(name)&&name!=='requestDirectoryGuardian')throw new CmsError('forbidden','Gebruik je eigen bedrijfsportaal voor deze handeling.',403);
  if(['saveMembership','removeSponsorMembership'].includes(name)&&globalRight(p,'users','manage'))return;
  if(directoryCommands.has(name)){

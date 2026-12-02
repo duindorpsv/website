@@ -24,9 +24,40 @@ const personDraft=(person:CmsPerson)=>{
  const {id,name,role='',group='',teamId='',bio='',mediaId='',email='',phone='',showContact=false,published=false,order=0,sportlinkId}=person;
  return {id,name,role,group,teamId,bio,mediaId,email,phone,showContact,published,order,...(sportlinkId?{sportlinkId}:{} )};
 };
+/** Withdrawals share the signer/worker locks: either sending/signing completes
+ * first or all pending authorization and mail intent is retired atomically. */
+async function retireSponsorDocumentIntents(tx:any,p:Principal,before:DomainStore,state:CmsState,requestId:string){
+ const original=before.state.sponsorship!,current=state.sponsorship!;
+ const proposals=current.proposals.filter(row=>row.status==='withdrawn'&&original.proposals.some(old=>old.id===row.id&&(old.status!=='withdrawn'||row.supersededByProposalId&&old.supersededByProposalId!==row.supersededByProposalId)));
+ const agreements=current.agreements.filter(row=>row.status==='cancelled'&&original.agreements.some(old=>old.id===row.id&&(old.status!=='cancelled'||row.supersededByProposalId&&old.supersededByProposalId!==row.supersededByProposalId)));
+ const proposalIds=proposals.map(row=>row.id),agreementIds=agreements.map(row=>row.id),references=[...proposalIds,...agreementIds];
+ if(!references.length)return;
+ if(agreementIds.length){
+  await tx`update cms_sponsor_signing_links set revoked_at=coalesce(revoked_at,clock_timestamp()) where agreement_id in ${tx(agreementIds)}`;
+  await tx`update cms_sponsor_signing_challenges set status='revoked' where agreement_id in ${tx(agreementIds)} and status='pending'`;
+  await tx`update cms_sponsor_agreement_deliveries set status='cancelled',last_error='Deze documentversie is ingetrokken.' where agreement_id in ${tx(agreementIds)} and status in ('queued','failed')`;
+ }
+ if(proposalIds.length)await tx`update cms_sponsor_concepts set status='cancelled',last_error='Deze documentversie is ingetrokken.' where proposal_id in ${tx(proposalIds)} and status in ('queued','failed')`;
+ await tx`update cms_sponsor_deliveries set status='cancelled' where reference_id in ${tx(references)} and status in ('queued','failed')`;
+ await tx`update cms_jobs set status='cancelled',lease_until=null,lease_owner=null where status in ('pending','processing') and (
+  kind in ('sponsor-notification','sponsor-document-mail') and payload->>'deliveryId' in (select id from cms_sponsor_deliveries where reference_id in ${tx(references)})
+  or kind='sponsor-concept-mail' and payload->>'deliveryId' in (select id::text from cms_sponsor_concepts where proposal_id in ${tx(references)})
+  or kind='sponsor-agreement-delivery-mail' and payload->>'deliveryId' in (select id::text from cms_sponsor_agreement_deliveries where agreement_id in ${tx(references)})
+ )`;
+ for(const row of [...proposals,...agreements])await tx`insert into cms_audit(id,actor_id,action,record_id,request_id,metadata) values (${crypto.randomUUID()},${p.id},${row.supersededByProposalId?'sponsor-document-revised':'sponsor-document-withdrawn'},null,${requestId},${tx.json({sourceId:row.id,sponsorId:row.sponsorId,...(row.supersededByProposalId?{revisionProposalId:row.supersededByProposalId}:{})})})`;
+}
 /** Domain writes share the existing content lock and leave every live snapshot intact. */
 export async function persistDomainStore(tx:any,p:Principal,before:DomainStore,state:CmsState,requestId:string,uploaded:string[]=[]){
  const original=before.state,sponsors=state.sponsorship!,directory=state.directory!;
+ // JSON signatures are checked by the store loader. Also reject cancellation
+ // when independent evidence or dependent finance/execution rows exist.
+ for(const agreement of sponsors.agreements){
+  const old=original.sponsorship!.agreements.find(row=>row.id===agreement.id);
+  if(agreement.status!=='cancelled'||!old||same(old,agreement))continue;
+  if(!['awaiting-signature','cancelled'].includes(old.status)||old.signatures.length||old.signedAt||agreement.signatures.length||agreement.signedAt)throw new CmsError('agreement-signed','Een overeenkomst met een handtekening kan niet worden ingetrokken of herzien.',409);
+  const [evidence]=await tx`select exists(select 1 from cms_sponsor_signatures where agreement_id=${agreement.id}) or exists(select 1 from cms_sponsor_records where kind in ('invoices','tasks') and data->>'agreementId'=${agreement.id}) as present`;
+  if(evidence.present)throw new CmsError('agreement-in-use','Deze overeenkomst heeft ondertekenbewijs, facturen of uitvoeringsafspraken en kan niet worden ingetrokken.',409);
+ }
  validateIds(state.people);validateIds(sponsors.sponsors);
  for(const company of sponsors.sponsors){
   const old=original.sponsorship!.sponsors.find(s=>s.id===company.id);if(same(old,company))continue;
@@ -67,6 +98,7 @@ export async function persistDomainStore(tx:any,p:Principal,before:DomainStore,s
   // Only the explicit template-removal command can remove an unused live resource.
   if(kind==='contractTemplates')for(const old of previous)if(!values.some((v:any)=>v.id===old.id))await tx`delete from cms_sponsor_records where id=${old.id} and kind='contractTemplates'`;
  }
+ await retireSponsorDocumentIntents(tx,p,before,state,requestId);
  for(const person of state.people){
   const old=original.people.find(v=>v.id===person.id);if(same(old,person))continue;
   const data=personDraft(person);
