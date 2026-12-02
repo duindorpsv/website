@@ -22,7 +22,7 @@ const inputSchema=z.discriminatedUnion('action',[
 export async function sponsorPdfAssets(){const root=join(process.cwd(),'public');const [logoPng,bodyFont,boldFont,headingFont,brushFont]=await Promise.all(['assets/logo.png','fonts/club-font-4.ttf','fonts/club-font-7.ttf','fonts/club-font-3.ttf','fonts/club-font-9.ttf'].map(path=>readFile(join(root,path))));return {logoPng,bodyFont,boldFont,headingFont,brushFont};}
 function requireRead(p:Principal){if(!sponsorStaff(p))throw new CmsError('forbidden','Je hebt sponsorbeheerrechten nodig voor conceptvoorstellen.',403);}
 async function proposal(tx:any,id:string,history=false){const [row]=await tx`select id,sponsor_id,version,data from cms_sponsor_records where id=${id} and kind='proposals'`;if(!row)throw new CmsError('missing','Het sponsorvoorstel bestaat niet.',404);await requireActiveSponsor(tx,row.sponsor_id);if(row.data.deletedAt&&!history)throw new CmsError('draft-deleted','Dit concept is verwijderd. De verzendhistorie blijft beschikbaar.',409);return row;}
-async function activeConcept(tx:any,row:any){const [record]=await tx`select r.data from cms_sponsor_records r join cms_sponsor_companies c on c.id=r.sponsor_id where r.id=${row.proposal_id} and r.kind='proposals' and coalesce(c.data->>'deletedAt','')=''`;if(record&&!record.data.deletedAt)return true;await tx`update cms_sponsor_concepts set status='cancelled',last_error='Het bronconcept is verwijderd.' where id=${row.id}`;await tx`update cms_domain_revision set version=version+1 where id=true`;return false;}
+async function activeConcept(tx:any,row:any){const [record]=await tx`select r.data from cms_sponsor_records r join cms_sponsor_companies c on c.id=r.sponsor_id where r.id=${row.proposal_id} and r.kind='proposals' and coalesce(c.data->>'deletedAt','')=''`;if(record&&!record.data.deletedAt&&record.data.status==='draft')return true;await tx`update cms_sponsor_concepts set status='cancelled',last_error='Het bronconcept is verwijderd.' where id=${row.id}`;await tx`update cms_domain_revision set version=version+1 where id=true`;return false;}
 export async function readSponsorConcepts(request:Request,proposalId:string){const actor=await workspaceActor(request.headers);return sqlClient().begin(async tx=>{
  const p=await freshActor(tx,actor);requireRead(p);await proposal(tx,proposalId,true);
  const rows=await sponsorConceptRows(tx,tx`c.proposal_id=${proposalId}`);
@@ -40,6 +40,7 @@ export async function requestSponsorConcept(request:Request,proposalId:string,va
   await workspaceRate('sponsor:concept:'+p.id,50,3600,tx);
   let id:string;
   if(input.action==='retry'){
+   if(record.data.status!=='draft')throw new CmsError('concept-closed','Dit concept is ingetrokken of omgezet. Gebruik het actuele herzieningsconcept.',409);
    const [delivery]=await tx`select * from cms_sponsor_concepts where id=${input.deliveryId} and proposal_id=${proposalId}`;
    if(!delivery)throw new CmsError('missing','Deze conceptversie bestaat niet.',404);
    if(delivery.status!=='failed')throw new CmsError('concept-retry','Alleen een mislukte verzending kan opnieuw worden aangeboden. Maak voor een bewuste nieuwe verzending een nieuwe conceptversie.',409);
