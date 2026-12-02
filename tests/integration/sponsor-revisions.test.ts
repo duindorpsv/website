@@ -94,7 +94,13 @@ test('sent sponsorship revisions preserve evidence, revoke obsolete signing auth
    const portal=await read(signer.cookie,true);for(const name of ['reviseSponsorProposal','reviseSponsorAgreement','withdrawSponsorProposal','cancelSponsorAgreement'])await assert.rejects(execute(envelope(portal.versions,name,[name.endsWith('Proposal')?first.id:oldAgreementId],true),signer.cookie,true),(error:any)=>error.status===403);
   });
   await t.test('deleting an unused revision retains its audit history and allows another pencil action',async()=>{
-   const deletedId=revisionId;await command('deleteSponsorDraft',[deletedId]);
+   const deletedId=revisionId,stale=await read(),draft=stale.state.sponsorship!.proposals.find(row=>row.id===deletedId)!;
+   await command('saveSponsorProposal',[{...draft,name:draft.name+' · tussentijds bijgewerkt'}]);
+   const beforeStaleDelete=await sql`select id,data,version,snapshot_bytes from cms_sponsor_records where id in ${sql([deletedId,oldAgreementId])} order by id`,staleDelete=envelope(stale.versions,'deleteSponsorDraft',[deletedId]);
+   await assert.rejects(execute(staleDelete),(error:any)=>error.status===409);
+   assert.deepEqual(await sql`select id,data,version,snapshot_bytes from cms_sponsor_records where id in ${sql([deletedId,oldAgreementId])} order by id`,beforeStaleDelete,'A stale delete must preserve the newer draft, source pointer and immutable document history');
+   assert.equal((await sql`select id from cms_audit where request_id=${staleDelete.operationId}`).length,0);
+   await command('deleteSponsorDraft',[deletedId]);
    const [deleted]=await sql`select data from cms_sponsor_records where id=${deletedId}`,[source]=await sql`select data,snapshot_bytes from cms_sponsor_records where id=${oldAgreementId}`;
    assert.ok(deleted.data.deletedAt);assert.equal(source.data.status,'cancelled');assert.equal(source.data.supersededByProposalId,undefined);assert.equal(source.snapshot_bytes,documentBefore.snapshot_bytes);
    await command('reviseSponsorAgreement',[oldAgreementId]);const [revisedSource]=await sql`select data from cms_sponsor_records where id=${oldAgreementId}`;revisionId=revisedSource.data.supersededByProposalId;assert.ok(revisionId);assert.notEqual(revisionId,deletedId);

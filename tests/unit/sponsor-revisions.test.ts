@@ -74,6 +74,7 @@ test('deleting an unused revision keeps its history and allows a later revision 
  for(const kind of ['proposal','agreement'] as const){
   const {state,proposal,agreement}=kind==='agreement'?unsigned():{...sent(),agreement:undefined},data=state.sponsorship!,source=kind==='agreement'?agreement!:proposal,id=source.id,bytes=kind==='agreement'?model.sponsorSnapshotBytes(agreement!):JSON.stringify(proposal.snapshot);
   const revise=()=>kind==='agreement'?model.reviseSponsorAgreement(state,committee,id):model.reviseSponsorProposal(state,committee,id),first=revise();assert.equal(first.revisionNumber,2);
+  assert.equal(domainCommandVersionKey('deleteSponsorDraft',[first.id]),'record:'+first.id,'Deleting a revision must check the same stored record version as editing it');
   model.deleteSponsorDraft(state,committee,first.id);assert.equal(source.supersededByProposalId,undefined);assert.equal(source.status,kind==='agreement'?'cancelled':'withdrawn');assert.ok(data.proposals.find(row=>row.id===first.id)?.deletedAt);
   const second=revise();assert.notEqual(second.id,first.id);assert.equal(second.revisionNumber,3);assert.equal(source.supersededByProposalId,second.id);assert.equal(second.sourceProposalId,proposal.id);assert.equal(second.sourceAgreementId,agreement?.id);
   assert.equal(kind==='agreement'?model.sponsorSnapshotBytes(agreement!):JSON.stringify(proposal.snapshot),bytes);assert.ok(data.proposals.find(row=>row.id===first.id)?.deletedAt,'The deleted revision is retained rather than erased or reused');

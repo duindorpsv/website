@@ -172,7 +172,6 @@ export function SponsorshipManager({initialSponsorId}:{initialSponsorId?:string}
     useEffect(()=>{if(sponsorDraft)beginEdit(['company:'+sponsorDraft.id,...data.memberships.filter(m=>m.sponsorId===sponsorDraft.id).map(m=>'membership:'+m.id)]);},[sponsorDraft?.id,beginEdit]);
     useEffect(()=>{if(businessDraft)beginEdit('company:'+businessDraft.sponsorId);},[businessDraft?.sponsorId,beginEdit]);
     useEffect(()=>{if(deleteSponsorId)beginEdit('company:'+deleteSponsorId);},[deleteSponsorId,beginEdit]);
-    useEffect(()=>{if(documentChange)beginEdit('record:'+documentChange.id);},[documentChange?.id,beginEdit]);
     useEffect(()=>{for(const value of [proposalDraft,itemDraft,packageDraft,taskDraft])if(value)beginEdit('record:'+value.id);},[proposalDraft?.id,itemDraft?.id,packageDraft?.id,taskDraft?.id,beginEdit]);
     const downloadContext = useRef('');
     downloadContext.current = `${userId}|${documentView?.kind}|${documentView?.id}|${editable}`;
@@ -382,6 +381,13 @@ export function SponsorshipManager({initialSponsorId}:{initialSponsorId?:string}
         }
     }
     function changeDocument(kind:DocumentChange['kind'],id:string,action:DocumentChange['action']) {
+        // A previous child edit can have changed its retired source too. Start
+        // this fresh confirmation from the versions in the loaded workspace.
+        beginEdit('record:'+id);
+        if(kind==='proposal'&&data.proposals.some(row=>row.id===id&&row.status==='converted')) {
+            const linked=data.agreements.find(row=>row.proposalId===id&&row.status!=='cancelled')||data.agreements.find(row=>row.proposalId===id);
+            if(linked)beginEdit('record:'+linked.id);
+        }
         setError('');setDocumentView(null);setDossierId(null);setDocumentChange({kind,id,action});
     }
     function canReviseProposal(proposal:SponsorProposal) {
