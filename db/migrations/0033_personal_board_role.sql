@@ -1,0 +1,2 @@
+ALTER TABLE "cms_memberships" ADD COLUMN "board_role" text;--> statement-breakpoint
+ALTER TABLE "cms_memberships" ADD CONSTRAINT "membership_board_role_check" CHECK ("cms_memberships"."board_role" in ('chair','secretary','member','committee'));

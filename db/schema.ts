@@ -1,4 +1,5 @@
-import {pgTable,text,boolean,timestamp,integer,bigint,jsonb,index,uniqueIndex,primaryKey,uuid,type AnyPgColumn} from 'drizzle-orm/pg-core';
+import {sql} from 'drizzle-orm';
+import {pgTable,text,boolean,timestamp,integer,bigint,jsonb,index,uniqueIndex,primaryKey,uuid,check,type AnyPgColumn} from 'drizzle-orm/pg-core';
 export * from './sponsor-schema';
 export * from './mollie-schema';
 export * from './resend-schema';
@@ -22,7 +23,7 @@ export const verification=pgTable('auth_verification',{id:text('id').primaryKey(
 export const twoFactor=pgTable('auth_two_factor',{id:text('id').primaryKey(),secret:text('secret').notNull(),backupCodes:text('backup_codes').notNull(),userId:text('user_id').notNull().references(()=>user.id,{onDelete:'cascade'}),verified:boolean('verified').default(false),failedVerificationCount:integer('failed_verification_count').default(0),lockedUntil:time('locked_until')},t=>[index('two_factor_user_idx').on(t.userId)]);
 export const roles=pgTable('cms_roles',{id:text('id').primaryKey(),name:text('name').notNull(),description:text('description').notNull().default(''),teamScoped:boolean('team_scoped').notNull().default(false),version:integer('version').notNull().default(1)});
 export const grants=pgTable('cms_grants',{roleId:text('role_id').notNull().references(()=>roles.id,{onDelete:'cascade'}),module:text('module').notNull(),action:text('action').notNull()},t=>[primaryKey({columns:[t.roleId,t.module,t.action]})]);
-export const memberships=pgTable('cms_memberships',{userId:text('user_id').primaryKey().references(()=>user.id,{onDelete:'cascade'}),roleId:text('role_id').notNull().references(()=>roles.id),active:boolean('active').notNull().default(true),version:integer('version').notNull().default(1)},t=>[index('membership_role_idx').on(t.roleId)]);
+export const memberships=pgTable('cms_memberships',{userId:text('user_id').primaryKey().references(()=>user.id,{onDelete:'cascade'}),roleId:text('role_id').notNull().references(()=>roles.id),boardRole:text('board_role',{enum:['chair','secretary','member','committee']}),active:boolean('active').notNull().default(true),version:integer('version').notNull().default(1)},t=>[index('membership_role_idx').on(t.roleId),check('membership_board_role_check',sql`${t.boardRole} in ('chair','secretary','member','committee')`)]);
 export const teams=pgTable('cms_teams',{id:text('id').primaryKey(),name:text('name').notNull()});
 export const departments=pgTable('cms_departments',{id:text('id').primaryKey(),name:text('name').notNull(),description:text('description').notNull().default(''),emails:jsonb('emails').notNull().default([]),active:boolean('active').notNull().default(true),confirmation:text('confirmation').notNull().default(''),version:integer('version').notNull().default(1)});
 export const userTeams=pgTable('cms_user_teams',{userId:text('user_id').notNull().references(()=>user.id,{onDelete:'cascade'}),teamId:text('team_id').notNull().references(()=>teams.id)},t=>[primaryKey({columns:[t.userId,t.teamId]}),index('user_team_team_idx').on(t.teamId)]);

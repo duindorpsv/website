@@ -1,4 +1,5 @@
-import {test,expect} from '@playwright/test';
+import {test,expect,type Page} from '@playwright/test';
+import {readFile} from 'node:fs/promises';
 import {assertLocalSupabaseTests,authCookies,loginEmail} from '../helpers/supabase-auth';
 import {loginWithEmailCode} from './login-fixture';
 import {sqlClient,closeDb} from '../../db';
@@ -27,22 +28,14 @@ test.beforeAll(async()=>{
 });
 test.afterAll(closeDb);
 
-test('account club functions open the canonical off-page dossier and save without replacing the administrator role',async({page})=>{
- test.setTimeout(120000);
- await loginWithEmailCode(page,account.email);
- const initial=await page.request.get('/api/cms/sponsor-workspace?mode=directory&page=1&pageSize=25').then(response=>response.json());
- expect(initial.listing.listingIds).not.toContain(personId);
- const before=(await sql`select role_id,active,version from cms_memberships where user_id=${account.id}`)[0];
- const accessWrites:string[]=[];
- page.on('request',request=>{if(request.method()==='PATCH'&&new URL(request.url()).pathname==='/api/cms/users/'+account.id)accessWrites.push(request.url());});
-
+async function openAccount(page:Page,accountName:string){
  await page.goto('/beheer#rollen');
  const firstAccounts=await page.request.get('/api/cms/users?limit=25&offset=0');
  expect(firstAccounts.status()).toBe(200);
  const {total,limit}=await firstAccounts.json(),accountPages=Math.ceil(total/limit);
  expect(total).toBeGreaterThan(0);
  expect(limit).toBeGreaterThan(0);
- const accounts=page.getByRole('region',{name:'Accounts',exact:true}),accountButton=accounts.getByRole('button').filter({has:page.getByText(name,{exact:true})});
+ const accounts=page.getByRole('region',{name:'Accounts',exact:true}),accountButton=accounts.getByRole('button').filter({has:page.getByText(accountName,{exact:true})});
  // CI keeps integration fixtures, so this account may be on any account-list page.
  for(let accountPage=1;accountPage<=accountPages;accountPage++){
   await expect(accounts).toHaveAttribute('aria-busy','false');
@@ -53,6 +46,18 @@ test('account club functions open the canonical off-page dossier and save withou
   expect((await nextAccountsResponse).status()).toBe(200);
  }
  await accountButton.click();
+}
+
+test('account club functions open the canonical off-page dossier and save without replacing the administrator role',async({page})=>{
+ test.setTimeout(120000);
+ await loginWithEmailCode(page,account.email);
+ const initial=await page.request.get('/api/cms/sponsor-workspace?mode=directory&page=1&pageSize=25').then(response=>response.json());
+ expect(initial.listing.listingIds).not.toContain(personId);
+ const before=(await sql`select role_id,active,version from cms_memberships where user_id=${account.id}`)[0];
+ const accessWrites:string[]=[];
+ page.on('request',request=>{if(request.method()==='PATCH'&&new URL(request.url()).pathname==='/api/cms/users/'+account.id)accessWrites.push(request.url());});
+
+ await openAccount(page,name);
  await expect(page.getByLabel(/^Toegangsrol/)).toHaveValue('admin');
  const link=page.getByRole('link',{name:'Clubfuncties beheren',exact:true});
  await expect(link).toHaveAttribute('href',`/beheer?persoon=${personId}&dossier=functions#register`);
@@ -89,4 +94,65 @@ test('account club functions open the canonical off-page dossier and save withou
  await expect(page.locator('.dd-breadcrumb>b')).toHaveText('Personen & gebruikers');
  await expect(page.getByText('Dit dossier is niet beschikbaar.',{exact:true})).toBeVisible();
  await expect(page.getByRole('dialog')).toHaveCount(0);
+});
+
+
+test('an administrator can add and remove their personal chair role without replacing administrator access',async({page,browser})=>{
+ test.setTimeout(180000);
+ await loginWithEmailCode(page,account.email);
+ await page.goto('/beheer#bestuur');
+ await expect(page.getByRole('heading',{name:'Bestuur inrichten',exact:true})).toBeVisible();
+ const unrelatedContext=await browser.newContext({baseURL:process.env.APP_BASE_URL||'http://127.0.0.1:62500'}),unrelated=await unrelatedContext.newPage();
+ try{
+  const owner=JSON.parse(await readFile('.runtime/e2e-account.json','utf8'));
+  await loginWithEmailCode(unrelated,owner.email);
+  const unrelatedBoard=await unrelated.request.get('/api/cms/board');
+  expect(unrelatedBoard.status()).toBe(200);
+  expect((await unrelatedBoard.json()).actor).toBeNull();
+
+  await openAccount(page,name);
+  await expect(page.getByLabel(/^Toegangsrol/)).toHaveValue('admin');
+  const personalRole=page.getByRole('combobox',{name:'Persoonlijke bestuursrol',exact:true});
+  await expect(personalRole).toHaveValue('');
+  await personalRole.selectOption('chair');
+  const save=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/cms/users/'+account.id&&response.request().method()==='PATCH');
+  await page.getByRole('button',{name:'Rechten bewaren',exact:true}).click();
+  expect((await save).status()).toBe(200);
+  await expect(page.getByText('Rechten opgeslagen. Log opnieuw in om je gewijzigde toegang te gebruiken.',{exact:true})).toBeVisible();
+  await expect(page.getByRole('region',{name:'Accounts',exact:true})).toHaveCount(0);
+  await expect(page.getByRole('button',{name:'Rechten bewaren',exact:true})).toHaveCount(0);
+  expect((await sql`select role_id,board_role,active from cms_memberships where user_id=${account.id}`)[0]).toEqual({role_id:'admin',board_role:'chair',active:true});
+  expect((await page.request.get('/api/cms/board')).status()).toBe(401);
+  await page.getByRole('link',{name:'Opnieuw inloggen',exact:true}).click();
+  await expect(page).toHaveURL(/\/beheer\/login$/);
+  await loginWithEmailCode(page,account.email);
+  await page.goto('/beheer#bestuur');
+  await expect(page.getByRole('heading',{name:'Voorzittersoverzicht',exact:true})).toBeVisible();
+  const chairData=await page.request.get('/api/cms/board').then(response=>response.json());
+  expect(chairData.actor).toMatchObject({id:personId,userId:account.id,role:'chair'});
+  expect(chairData.permissions.configure).toBe(true);
+  const bootstrap=await page.request.get('/api/cms/bootstrap').then(response=>response.json());
+  expect(bootstrap.principal.roleId).toBe('admin');
+  await page.screenshot({path:test.info().outputPath('administrator-and-chair.png'),fullPage:true});
+
+  await openAccount(page,name);
+  await expect(page.getByLabel(/^Toegangsrol/)).toHaveValue('admin');
+  await expect(personalRole).toHaveValue('chair');
+  await personalRole.selectOption('');
+  const clear=page.waitForResponse(response=>new URL(response.url()).pathname==='/api/cms/users/'+account.id&&response.request().method()==='PATCH');
+  await page.getByRole('button',{name:'Rechten bewaren',exact:true}).click();
+  expect((await clear).status()).toBe(200);
+  await expect(page.getByText('Rechten opgeslagen. Log opnieuw in om je gewijzigde toegang te gebruiken.',{exact:true})).toBeVisible();
+  expect((await sql`select role_id,board_role,active from cms_memberships where user_id=${account.id}`)[0]).toEqual({role_id:'admin',board_role:null,active:true});
+  expect((await page.request.get('/api/cms/board')).status()).toBe(401);
+  await page.getByRole('link',{name:'Opnieuw inloggen',exact:true}).click();
+  await loginWithEmailCode(page,account.email);
+  await page.goto('/beheer#bestuur');
+  await expect(page.getByRole('heading',{name:'Bestuur inrichten',exact:true})).toBeVisible();
+  await expect(page.getByRole('heading',{name:'Voorzittersoverzicht',exact:true})).toHaveCount(0);
+  const cleared=await page.request.get('/api/cms/board').then(response=>response.json());
+  expect(cleared.actor).toBeNull();expect(cleared.permissions.configure).toBe(true);
+  const stillUnrelated=await unrelated.request.get('/api/cms/board');
+  expect(stillUnrelated.status()).toBe(200);expect((await stillUnrelated.json()).actor).toBeNull();
+ }finally{await unrelatedContext.close();}
 });
