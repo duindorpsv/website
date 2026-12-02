@@ -21,6 +21,7 @@ export async function changeAccount(p:Principal,id:string,value:unknown){
  const sql=sqlClient();
  await sql.begin(async tx=>{
   await tx`select pg_advisory_xact_lock(736403)`;
+  await tx`select pg_advisory_xact_lock(736402)`;
   const actor=await actorPrincipal(p.id,tx);
   authorize(actor,'users','manage');
   if(body.roleId==='admin'&&actor.roleId!=='admin')throw new CmsError('forbidden','Alleen een volledige beheerder kan beheerders toekennen.',403);
