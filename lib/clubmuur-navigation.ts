@@ -70,6 +70,21 @@ const movedClubLinks:Record<string,string>={
 // These routes are retained for the VPS handoff, but are not menu destinations.
 const hiddenMenuPaths=new Set(['/clubmuur/wedstrijden/oefenwedstrijd','/clubmuur/media/club-tv']);
 const isHiddenMenuLink=(link:unknown)=>isRecord(link)&&typeof link.href==='string'&&hiddenMenuPaths.has(link.href.split(/[?#]/)[0]);
+/** Add the volunteer workflow to the former default link, preserving custom menus.
+ * Retaining the existing ID also avoids collisions with user-created link IDs.
+ */
+export function migrateVacanciesNavigation(value:unknown):unknown{
+ if(!Array.isArray(value))return value;
+ const links=value.flatMap(item=>isRecord(item)?[item,...(Array.isArray(item.children)?item.children:[])]:[]);
+ if(links.some(link=>isRecord(link)&&typeof link.href==='string'&&link.href.split(/[?#]/)[0]==='/clubmuur/club/vacatures'))return value;
+ return value.map(item=>{
+  if(!isRecord(item)||item.id!=='club'||!Array.isArray(item.children))return item;
+  const index=item.children.findIndex(child=>isRecord(child)&&child.id==='club-vrijwilligers'&&child.label==='Vrijwilligers'&&child.href==='/clubmuur/club/vrijwilligers');
+  if(index<0)return item;
+  const children=[...item.children];children[index]={...children[index],label:'Vacatures & vrijwilligers',href:'/clubmuur/club/vacatures'};
+  return {...item,children};
+ });
+}
 // Keep customised menus when former homepage sections become proper pages.
 export function migrateClubNavigation(value:unknown):unknown{
  if(!Array.isArray(value))return value;
@@ -77,16 +92,13 @@ export function migrateClubNavigation(value:unknown):unknown{
  const storyPath='/clubmuur/verhalen';
  const allLinks=value.flatMap(item=>isRecord(item)?[item,...(Array.isArray(item.children)?item.children:[])]:[]);
  const hasStoryLink=allLinks.some(link=>isRecord(link)&&typeof link.href==='string'&&link.href.split(/[?#]/)[0]===storyPath);
- const hasVacanciesLink=allLinks.some(link=>isRecord(link)&&typeof link.href==='string'&&link.href.split(/[?#]/)[0]==='/clubmuur/club/vacatures');
  const usedIds=new Set(allLinks.filter(isRecord).map(link=>link.id));
  let storyId='nieuws-verhalen',suffix=2;while(usedIds.has(storyId))storyId=`nieuws-verhalen-${suffix++}`;
- return value.map(item=>{
+ return migrateVacanciesNavigation(value.map(item=>{
   if(!isRecord(item))return item;
   const migrated=migrateLink(item) as Record<string,unknown>;
   if(!Array.isArray(item.children))return migrated;
   const children=item.children.filter(child=>!isHiddenMenuLink(child)).map(migrateLink);
-  // Upgrade only the former default volunteer destination. Custom links remain intact.
-  if(item.id==='club'&&!hasVacanciesLink){const index=children.findIndex(child=>isRecord(child)&&child.id==='club-vrijwilligers'&&child.label==='Vrijwilligers'&&child.href==='/clubmuur/club/vrijwilligers');if(index>=0)children[index]={...(children[index] as Record<string,unknown>),label:'Vacatures & vrijwilligers',href:'/clubmuur/club/vacatures'};}
   // Upgrade only the former default combined entry; custom labels and menus stay intact.
   // Once the renamed menu is saved, removing its stories entry remains an explicit choice.
   const combinedIndex=item.id==='nieuws'?children.findIndex(child=>isRecord(child)&&child.id==='nieuws-alle'&&child.href==='/clubmuur/nieuws'&&['Nieuws & verhalen','Nieuws & wedstrijdverhalen'].includes(child.label as string)):-1;
@@ -95,7 +107,7 @@ export function migrateClubNavigation(value:unknown):unknown{
    if(!hasStoryLink)children.splice(combinedIndex+1,0,{id:storyId,label:'Verhalen & columns',href:storyPath});
   }
   return {...migrated,children};
- });
+ }));
 }
 
 export function validClubNavigation(value:unknown):value is ClubNavigationItem[]{

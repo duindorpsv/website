@@ -20,7 +20,7 @@ export async function maintainVacancies(now=new Date(),transaction?:any){
    if(vacancy.scheduledBy)try{const context=await vacancyContext(tx,await actorPrincipal(vacancy.scheduledBy,tx));requireVacancyContent(context,vacancy,'publish');allowed=true;}catch{/* The due snapshot never inherits a system account's rights. */}
    allowed=allowed&&vacancy.scheduled.positions>=vacancy.filled&&(!vacancy.scheduled.closesAt||vacancy.scheduled.closesAt>=vacancyToday(now));
    if(allowed){vacancy.live=structuredClone(vacancy.scheduled);vacancy.liveVersion=vacancy.scheduledVersion;vacancy.publication='published';}
-   else vacancy.publication=vacancy.live?'published':'review';
+   else vacancy.publication='review';
    vacancy.scheduled=null;vacancy.scheduledVersion=0;vacancy.scheduledBy='';vacancy.publishAt='';vacancy.updatedAt=at;vacancy.version++;
    await tx`insert into cms_audit(id,actor_id,action,record_id,request_id,metadata) values (${randomUUID()},null,${allowed?'vacancy-scheduled-published':'vacancy-scheduled-revoked'},${vacancy.id},${randomUUID()},${tx.json({liveVersion:vacancy.liveVersion})})`;
   }

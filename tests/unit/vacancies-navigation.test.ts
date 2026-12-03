@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {defaultClubNavigation,migrateClubNavigation} from '../../lib/clubmuur-navigation';
+import {defaultClubNavigation,migrateClubNavigation,migrateVacanciesNavigation} from '../../lib/clubmuur-navigation';
 import {clubPathFromSegments,isClubContentPath,clubPageGroup} from '../../lib/clubmuur-page-routes';
 import {createCmsSeed} from '../../lib/cms/seed';
 
@@ -17,4 +17,11 @@ test('vacancies menu upgrade replaces only the former default volunteer destinat
 test('vacancies migration preserves an explicitly added existing vacancy link and never duplicates default navigation',()=>{
  assert.deepEqual(migrateClubNavigation(defaultClubNavigation),defaultClubNavigation);
  const saved=[{id:'club',label:'Onze club',href:'/clubmuur/club',children:[{id:'club-vrijwilligers',label:'Vrijwilligers',href:'/clubmuur/club/vrijwilligers'},{id:'eigen-vacatures',label:'Help onze club',href:'/clubmuur/club/vacatures'}]}];assert.deepEqual(migrateClubNavigation(saved),saved);
+});
+
+test('vacancies runtime menu migration respects explicit removal, disabled links and custom destinations',()=>{
+ const base={id:'club',label:'Onze club',href:'/clubmuur/club'},legacy={id:'club-vrijwilligers',label:'Vrijwilligers',href:'/clubmuur/club/vrijwilligers'};
+ const migrated=migrateVacanciesNavigation([{...base,children:[legacy]}]) as {children:{id:string;label:string;href:string}[]}[];assert.equal(migrated[0].children[0].id,legacy.id);assert.equal(migrated[0].children[0].href,'/clubmuur/club/vacatures');
+ for(const value of [[{...base,children:[]}],[{...base,children:[{...legacy,label:'Onze eigen vrijwilligers'}]}],[{...base,children:[legacy,{id:'disabled-vacancies',label:'Bewust verborgen',href:'/clubmuur/club/vacatures',enabled:false}]}]])assert.deepEqual(migrateVacanciesNavigation(value),value);
+ assert.deepEqual(migrateVacanciesNavigation(migrated),migrated);assert.deepEqual(migrateVacanciesNavigation(defaultClubNavigation),defaultClubNavigation);
 });
