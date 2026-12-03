@@ -8,7 +8,7 @@ import {useCMS} from './provider';
 import {useCmsPageHeader} from './page-header';
 import {MailDeliveryStatus} from './provider-delivery-status';
 import {useVacancies} from '@/lib/vacancies-client';
-import {applicationKindLabels,applicationStatusLabels,emptyVacancy,getPublicVacancies,vacancyCategories,vacancyContent,vacancyKindLabels,vacancyPublicationLabels,vacancyRecruitmentLabels,type ApplicationStatus,type Vacancy,type VacancyApplication,type VacancyContent,type VacancySettings,type VacancyStaff,type VacancyWorkspace} from '@/lib/cms/vacancies';
+import {applicationKindLabels,applicationStatusLabels,emptyVacancy,getPublicVacancies,vacancyCategories,vacancyContent,vacancyRequiresAppointment,vacancyKindLabels,vacancyPublicationLabels,vacancyRecruitmentLabels,type ApplicationStatus,type Vacancy,type VacancyApplication,type VacancyContent,type VacancySettings,type VacancyStaff,type VacancyWorkspace} from '@/lib/cms/vacancies';
 import './vacancies-manager.css';
 
 const tabs=[{id:'overview',label:'Overzicht',icon:ClipboardList},{id:'vacancies',label:'Vacatures',icon:BriefcaseBusiness},{id:'applications',label:'Reacties',icon:Inbox},{id:'pool',label:'Belangstellenden',icon:HeartHandshake},{id:'settings',label:'Instellingen',icon:Settings}] as const;
@@ -137,7 +137,7 @@ function ApplicationDetail({application,workspace,store,staff,actorId,people,clo
  const events=workspace.events.filter(event=>event.applicationId===application.id).slice().sort((a,b)=>b.at.localeCompare(a.at)),onboarding=workspace.onboarding.find(row=>row.applicationId===application.id);
  const deliveries=(workspace.deliveries||[]).filter(row=>row.applicationId===application.id),selectedDelivery=deliveries.find(row=>row.id===deliveryId);
  const followupDirty=edits.status!==base.current.status||edits.assigneeId!==base.current.assigneeId||edits.nextAction!==base.current.nextAction||edits.nextActionAt!==localDateTime(base.current.nextActionAt)||linkedVacancyId!==base.current.vacancyId;
- const versionConflict=edits.version!==application.version,requiresAppointment=application.vacancySnapshot?.requiresAppointment||workspace.vacancies.find(row=>row.id===application.vacancyId)?.live?.requiresAppointment;
+ const versionConflict=edits.version!==application.version,requiresAppointment=vacancyRequiresAppointment(workspace.vacancies.find(row=>row.id===application.vacancyId)?.live,application.vacancySnapshot,application.sourceVacancySnapshot);
  const meeting=workspace.meetings?.find(row=>row.applicationId===application.id);
  const messageDirty=!selectedDelivery||selectedDelivery.subject!==subject||selectedDelivery.body!==message||selectedDelivery.kind!==messageKind||selectedDelivery.version!==deliveryVersion;
  function acceptResult(result:VacancyWorkspace,reset=false){const fresh=result.applications.find(row=>row.id===application.id);if(!fresh)return;base.current=structuredClone(fresh);setEdits(previous=>reset?applicationEdits(fresh):{...previous,version:fresh.version});if(reset)setLinkedVacancyId(fresh.vacancyId);}

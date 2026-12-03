@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {existsSync} from 'node:fs';
 import {join} from 'node:path';
-import {emptyVacancyWorkspace,createVacancy,saveVacancy,publishVacancy,getPublicVacancies,getPublicVacancy,vacancyContent,submitVacancyApplication,updateVacancyApplication,completeVacancyPlacement,canViewVacancyApplication,addVacancyApplicationNote,toggleVacancyOnboarding,setVacancyRecruitment,archiveVacancy,vacancyNeedsAttention,defaultVacancySettings,type VacancyWorkspace} from '../../lib/cms/vacancies';
+import {emptyVacancyWorkspace,createVacancy,saveVacancy,publishVacancy,getPublicVacancies,getPublicVacancy,vacancyContent,submitVacancyApplication,updateVacancyApplication,completeVacancyPlacement,vacancyRequiresAppointment,canViewVacancyApplication,addVacancyApplicationNote,toggleVacancyOnboarding,setVacancyRecruitment,archiveVacancy,vacancyNeedsAttention,defaultVacancySettings,type VacancyWorkspace} from '../../lib/cms/vacancies';
 import {vacancyContentFixture,vacancyApplicationFixture,vacancyFixtureTime as now} from '../helpers/vacancies-fixtures';
 
 const editor='fixture-content-editor',publisher='fixture-publisher',candidateManager='fixture-candidate-manager',outsider='fixture-unrelated-committee';
@@ -141,4 +141,33 @@ test('vacancies: first completion anchors retention and later edits, reopening o
 test('vacancies: repeated deliberate links preserve a general-interest original null snapshot',()=>{
  const {workspace,vacancy}=fixture(),application=receive(workspace,undefined,{kind:'interest'}),other=createVacancy(workspace,vacancyContentFixture(),publisher,now);publishVacancy(workspace,other.id,publisher,'',now);
  updateVacancyApplication(workspace,application.id,{vacancyId:vacancy.id},candidateManager,application.version,now);updateVacancyApplication(workspace,application.id,{vacancyId:other.id},candidateManager,application.version,now);assert.equal(application.sourceVacancySnapshot,null);assert.equal(application.vacancySnapshot!.id,other.id);assert.equal(application.vacancyVersion,other.liveVersion);
+});
+
+
+test('vacancies: every published board function requires recorded appointment even when its optional flag is false',()=>{
+ const {workspace,vacancy}=fixture({category:'Bestuur',requiresAppointment:false}),application=receive(workspace,vacancy.id);
+ updateVacancyApplication(workspace,application.id,{status:'agreed'},candidateManager,application.version,now);
+ assert.equal(vacancyRequiresAppointment(vacancy.live,application.vacancySnapshot,application.sourceVacancySnapshot),true);
+ assert.throws(()=>completeVacancyPlacement(workspace,application.id,{personId:'fixture-board-person',startDate:'2026-12-14',appointmentConfirmed:false},candidateManager,now),/benoeming/);
+ assert.equal(vacancy.filled,0);assert.equal(application.status,'agreed');assert.equal(workspace.onboarding.length,0);
+ completeVacancyPlacement(workspace,application.id,{personId:'fixture-board-person',startDate:'2026-12-14',appointmentConfirmed:true},candidateManager,now);
+ assert.equal(application.status,'started');assert.equal(vacancy.filled,1);
+});
+test('vacancies: an original board application retains its appointment condition after deliberate relinking to another published role',()=>{
+ const {workspace,vacancy}=fixture({category:'Bestuur',requiresAppointment:false}),application=receive(workspace,vacancy.id);
+ const other=createVacancy(workspace,vacancyContentFixture({category:'Jeugd',requiresAppointment:false}),publisher,now);publishVacancy(workspace,other.id,publisher,'',now);
+ updateVacancyApplication(workspace,application.id,{vacancyId:other.id,status:'agreed'},candidateManager,application.version,now);
+ assert.equal(application.vacancySnapshot!.category,'Jeugd');assert.equal(application.sourceVacancySnapshot!.category,'Bestuur');
+ assert.equal(vacancyRequiresAppointment(other.live,application.vacancySnapshot,application.sourceVacancySnapshot),true);
+ assert.throws(()=>completeVacancyPlacement(workspace,application.id,{personId:'fixture-relinked-board-person',startDate:'2026-12-14',appointmentConfirmed:false},candidateManager,now),/benoeming/);
+ assert.equal(other.filled,0);assert.equal(application.status,'agreed');
+ completeVacancyPlacement(workspace,application.id,{personId:'fixture-relinked-board-person',startDate:'2026-12-14',appointmentConfirmed:true},candidateManager,now);assert.equal(application.status,'started');
+});
+test('vacancies: an unpublished future board draft cannot introduce an appointment condition into an existing non-board placement',()=>{
+ const {workspace,vacancy}=fixture({category:'Jeugd',requiresAppointment:false}),application=receive(workspace,vacancy.id);
+ updateVacancyApplication(workspace,application.id,{status:'agreed'},candidateManager,application.version,now);
+ saveVacancy(workspace,vacancy.id,{...vacancyContent(vacancy),category:'Bestuur',requiresAppointment:true},editor,vacancy.version,now);
+ assert.equal(vacancy.category,'Bestuur');assert.equal(vacancy.live!.category,'Jeugd');
+ assert.equal(vacancyRequiresAppointment(vacancy.live,application.vacancySnapshot,application.sourceVacancySnapshot),false);
+ completeVacancyPlacement(workspace,application.id,{personId:'fixture-published-youth-person',startDate:'2026-12-14',appointmentConfirmed:false},candidateManager,now);assert.equal(application.status,'started');
 });

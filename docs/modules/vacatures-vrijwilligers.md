@@ -37,6 +37,8 @@ Er worden geen club- of wettelijke termijnen aangenomen: contacttermijn, bewaart
 - Na de dossiertermijn worden contact, vrije tekst, notities, mailinhoud en jobpayloads beheerd gewist. Bij nog geldige pooltoestemming blijven uitsluitend naam en e-mailadres als minimale belangstelling tot de pooldeadline over; het oude dossier blijft gewist. Bewust heropenen van deze minimale belangstelling als actieve opvolging begint een nieuw dossierdoel. Verlopen pooltoestemming is geen reden om een nog actief, afzonderlijk behandeld dossier te wissen.
 - Handmatig intrekken stopt openstaande mails. De beheerde anonimiseeractie wist kandidaattekst, contact, interne historie, mailinhoud en jobpayloads. De minimale referentie, openbare bronversie en audit blijven. Een eerder rechtsgeldig aangelegde persoon/clubfunctie en plaatsingsfeit in het centrale personenregister worden niet automatisch verwijderd; dat register heeft een eigen verantwoordelijkheid.
 
+Intrekken en wissen verloopt via een bevoegde behandelaar in de backoffice; er is geen openbare zelfservicelink voor kandidaten. De mailhistorie toont maximaal de laatste 2.000 berichten voor de huidige kandidatenpagina; oudere berichten blijven onder hetzelfde bewaarbeleid vallen.
+
 Er zijn geen bijlage-uploads in deze module. Als die later worden toegevoegd, moeten hun bestanden en verwijzingen aan dezelfde wisprocedure worden gekoppeld.
 
 ## Migratie en oplevering

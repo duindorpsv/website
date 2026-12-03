@@ -1,7 +1,7 @@
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {activitySchema,planningInstant,validPlanningDate} from '../cms/planning';
-import {completeVacancyPlacement,getPublicVacancy,type VacancyWorkspace} from '../cms/vacancies';
+import {completeVacancyPlacement,getPublicVacancy,vacancyRequiresAppointment,type VacancyWorkspace} from '../cms/vacancies';
 import {directoryPersonTemplate,directoryProfileTemplate} from '../cms/directory';
 import {directorySchema} from '../cms/directory-schema';
 import {has} from './permissions';
@@ -57,7 +57,7 @@ async function stagePlacement(tx:any,context:VacancyContext,state:VacancyWorkspa
  if(!vacancy)throw new CmsError('vacancy-required','Koppel de reactie eerst aan een concrete vacature.',422);
  const live=getPublicVacancy(state,vacancy.id);
  if(!live||vacancy.filled>=live.positions||vacancy.recruitment==='filled')throw new CmsError('vacancy-capacity-conflict','De vacature is inmiddels gesloten of alle plekken zijn ingevuld. Je invoer blijft behouden; laad de actuele stand.',409);
- const appointmentRequired=[vacancy.live,row.vacancySnapshot,row.sourceVacancySnapshot].some(content=>content?.category==='Bestuur'||content?.requiresAppointment);
+ const appointmentRequired=vacancyRequiresAppointment(vacancy.live,row.vacancySnapshot,row.sourceVacancySnapshot);
  if(appointmentRequired&&!input.input.appointmentConfirmed)throw new CmsError('vacancy-appointment','Bevestig eerst dat de benoeming voor deze bestuursfunctie is vastgelegd.',422);
  const [prior]=await tx`select id from cms_vacancy_placements where application_id=${row.id}`;
  if(prior)throw new CmsError('vacancy-placement-exists','Deze reactie heeft al een plaatsing.',409);
