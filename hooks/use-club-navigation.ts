@@ -1,7 +1,7 @@
 'use client';
 
 import {useEffect,useState} from 'react';
-import {defaultClubNavigation,migrateClubNavigation,validClubNavigation,type ClubNavigationItem} from '@/lib/clubmuur-navigation';
+import {defaultClubNavigation,migrateVacanciesNavigation,validClubNavigation,type ClubNavigationItem} from '@/lib/clubmuur-navigation';
 import {useCMS} from '@/components/cms/provider';
 import {cmsNavigation} from '@/lib/cms/navigation';
 import {createCmsSeed} from '@/lib/cms/seed';
@@ -35,7 +35,8 @@ const legacyDefault:ClubNavigationItem[] = [
 
 export function useClubNavigation(baseOnly=false):ClubNavigationItem[]{
  const {state}=useCMS();
- const items=state.appearance?.navigation||defaultClubNavigation;
+ const candidate=migrateVacanciesNavigation(state.appearance?.navigation||defaultClubNavigation);
+ const items=validClubNavigation(candidate)?candidate:defaultClubNavigation;
  return baseOnly?items:cmsNavigation(items,state,seedNavigationPages);
 }
 

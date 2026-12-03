@@ -4,6 +4,7 @@ import {sqlClient} from '../../db';
 import {resendEventTypes} from '../cms/resend-status';
 import {CmsError} from './errors';
 import {applyNewsletterWebhook} from './newsletter-webhook';
+import {applyVacancyWebhook} from './vacancy-mail';
 
 const envelope=z.object({type:z.string().min(1).max(100)});
 const eventSchema=z.object({type:z.enum(resendEventTypes),created_at:z.string().datetime({offset:true}),data:z.object({email_id:z.string().uuid(),tags:z.record(z.string().max(512)).optional()})});
@@ -28,6 +29,7 @@ export async function resendWebhook(raw:string,headers:Headers){
   // Re-run the idempotent newsletter projection on a retry: an early event may
   // have arrived before its delivery became visible to this transaction.
   await applyNewsletterWebhook(tx,event,id);
+  await applyVacancyWebhook(tx,event);
  });
  return {ok:true};
 }

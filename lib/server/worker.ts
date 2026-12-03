@@ -1,4 +1,5 @@
 import {deliverSponsorConcept,markSponsorConceptExhausted} from './sponsor-concepts';
+import {deliverVacancyMail,markVacancyMailExhausted} from './vacancy-mail';
 import {deliverSponsorAgreementDelivery,markSponsorAgreementDeliveryExhausted} from './sponsor-agreement-composer';
 import {processSponsorEnquiry} from './sponsor-enquiries';
 import {deliverSponsorReminder} from './sponsor-reminders';
@@ -46,7 +47,8 @@ export async function runOnce(workerId = crypto.randomUUID(),progress:WorkerProg
     let status = 'done';
     const renewal=createWorkerLeaseRenewal(()=>renewJobLease(job.id,workerId),progress);
     try {
-        if(job.kind==='sponsor-enquiry')await processSponsorEnquiry(job.payload.submissionId);
+        if(job.kind==='vacancy-mail')await deliverVacancyMail(job.payload.deliveryId,workerId,job.id);
+        else if(job.kind==='sponsor-enquiry')await processSponsorEnquiry(job.payload.submissionId);
         else if(job.kind==='sponsor-notification')await deliverSponsorReminder(job.payload.deliveryId,job.payload.reminderId);
         else if(job.kind==='sponsor-weekly-reminder')await deliverSponsorWeeklyReminder(job.payload.deliveryId);
         else if(job.kind==='sponsor-concept-mail')await deliverSponsorConcept(job.payload.deliveryId);
@@ -136,6 +138,7 @@ export async function runOnce(workerId = crypto.randomUUID(),progress:WorkerProg
         const code = error instanceof Error && 'code' in error ? String(error.code) : 'processing-failed';
         await sql `update cms_jobs set status=${permanent ? 'failed' : 'pending'},lease_until=null,lease_owner=null,last_error=${code.slice(0, 100)},run_at=now()+${wait}*interval '1 second' where id=${job.id} and lease_owner=${workerId} and status='processing'`;
         if(permanent&&job.kind==='sponsor-concept-mail')await markSponsorConceptExhausted(job.payload.deliveryId,job.id);
+        if(permanent&&job.kind==='vacancy-mail')await markVacancyMailExhausted(job.payload.deliveryId,job.id);
         if(permanent&&job.kind==='sponsor-agreement-delivery-mail')await markSponsorAgreementDeliveryExhausted(job.payload.deliveryId,job.id);
         if(permanent&&job.kind==='sponsor-document-mail')await markSponsorDocumentMailExhausted(job.payload.deliveryId,job.id);
         if(permanent&&job.kind==='sponsor-weekly-reminder')await markSponsorWeeklyReminderExhausted(job.payload.deliveryId,job.id);

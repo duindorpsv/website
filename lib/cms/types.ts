@@ -1,7 +1,7 @@
 import type {JSONContent} from '@tiptap/react';
 export type CmsDoc = JSONContent;
 export type ContentStatus = 'draft'|'review'|'scheduled'|'published'|'archived';
-export type Permission = 'news'|'stories'|'pages'|'media'|'people'|'forms'|'settings'|'users'|'directory'|'sponsors'|'publish'|'donors'|'donors-manage'|'donors-invoice'|'donors-settings'|'board';
+export type Permission = 'news'|'stories'|'pages'|'media'|'people'|'forms'|'settings'|'users'|'directory'|'sponsors'|'publish'|'donors'|'donors-manage'|'donors-invoice'|'donors-settings'|'board'|'vacancies'|'vacancy-applications';
 export type SEO = {title:string;description:string;noIndex:boolean};
 export type Revision<T> = {id:string;at:string;label:string;data:T};
 export type ContentType = 'news'|'story';

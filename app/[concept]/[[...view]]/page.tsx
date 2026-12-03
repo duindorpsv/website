@@ -1,4 +1,6 @@
 import {cache} from 'react';
+import {publicVacancies} from '@/lib/server/vacancy-store';
+const vacancyList=cache(()=>publicVacancies());
 import {archiveResolve} from '@/lib/server/club-archive';
 import {loadPublicState,loadPublicArchive} from '@/lib/server/public-content';
 const publicState=cache(loadPublicState),publicArchive=cache(loadPublicArchive),archiveItem=cache(archiveResolve);
@@ -20,8 +22,10 @@ export async function generateMetadata({params}:{params:Promise<{concept:string;
  const article=state.articles.find(a=>!a.deletedAt&&a.live&&`${a.live.contentType==='story'?'verhalen':'nieuws'}/${a.live.slug}`===path)?.live;
  const page=state.pages.find(p=>!p.deletedAt&&p.live?.slug===path)?.live;
  const archiveMatch=/^club\/(tijdlijn|museum)\/([^/]+)$/.exec(path),archive=archiveMatch?await archiveItem(archiveMatch[1]==='museum'?'object':'moment',archiveMatch[2]):null;
- const live=article||page;const title=archive?.title||live?.seo.title||live?.title||clubContentTitles[path]||(path.startsWith('teams/')?'Teaminformatie':'Onze Trots');
- const description=archive?.intro||live?.seo.description||live?.intro||state.settings.siteDescription;
+ const vacancyMatch=/^club\/vacatures\/([^/]+)$/.exec(path),vacancy=vacancyMatch?(await vacancyList()).vacancies.find(row=>row.slug===vacancyMatch[1]):undefined;
+ if(vacancyMatch&&!vacancy)notFound();
+ const live=article||page;const title=vacancy?.title||archive?.title||live?.seo.title||live?.title||clubContentTitles[path]||(path.startsWith('teams/')?'Teaminformatie':'Onze Trots');
+ const description=vacancy?.intro||archive?.intro||live?.seo.description||live?.intro||state.settings.siteDescription;
  const baseUrl=process.env.APP_BASE_URL||'http://localhost:3000';
  const canonical=new URL(path==='home'?'/clubmuur':`/clubmuur/${path}`,baseUrl).href;
  const archiveState=archiveMatch?(await publicArchive()):undefined;
@@ -42,6 +46,8 @@ export default async function Page({ params,searchParams }: { params: Promise<{c
   redirect(`${destination}${params.size?`?${params}`:''}`);
  }
  if(concept!=='clubmuur')notFound();
+ const vacancyPath=path==='club/vacatures'||path.startsWith('club/vacatures/'),vacancies=vacancyPath||path==='home'?(await vacancyList()).vacancies:undefined;
+ if(path.startsWith('club/vacatures/')&&!vacancies?.some(row=>row.slug===path.split('/')[2])||vacancyPath&&path.split('/').length>3)notFound();
  const archivePath=/^club\/(tijdlijn|museum)(?:\/|$)/.test(path);
  let archiveState;
  if(archivePath||path==='home'){archiveState=await publicArchive();if(path.split('/').length===3){const item=await archiveItem(path.startsWith('club/museum')?'object':'moment',path.split('/')[2]);if(!item)notFound();if(item.slug!==path.split('/')[2])permanentRedirect('/clubmuur/'+(path.startsWith('club/museum')?'club/museum/':'club/tijdlijn/')+item.slug);}}
@@ -59,5 +65,5 @@ export default async function Page({ params,searchParams }: { params: Promise<{c
  const heroLayout=pickHeroLayout(heroPreview??visit?.get(HERO_VISIT_COOKIE)?.value,Math.random(),enabled,catalog);
  const photoPreview=resolveHeroPhoto(query.photo,heroLayout,enabled,catalog);
  const heroPhoto=photoPreview??pickHeroPhoto(heroLayout,heroPreview?undefined:visit?.get(HERO_PHOTO_COOKIE)?.value,Math.random(),enabled,catalog);
- return <ClubSite archiveState={archiveState} key={`${concept}-${path}`} concept="clubmuur" initialState={state} section={section} contentPath={contentPage?path:undefined} headerDesign={headerDesign} heroLayout={heroLayout} heroPhoto={heroPhoto} heroPreview={!!heroPreview||!!photoPreview}/>;
+ return <ClubSite initialVacancies={vacancies} archiveState={archiveState} key={`${concept}-${path}`} concept="clubmuur" initialState={state} section={section} contentPath={contentPage?path:undefined} headerDesign={headerDesign} heroLayout={heroLayout} heroPhoto={heroPhoto} heroPreview={!!heroPreview||!!photoPreview}/>;
 }

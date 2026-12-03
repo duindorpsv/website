@@ -1,6 +1,7 @@
 'use client';
 
 import {useState} from 'react';
+import {VacanciesSummary} from '../vacancies-summary';
 import {ArrowRight,CalendarDays,Check,ClipboardCheck,FileCheck2,Gavel,ListChecks,Plus,UsersRound} from 'lucide-react';
 import {boardToday,formatBoardDate,type BoardPageProps,type Meeting} from '@/lib/cms/board';
 import {boardWork,nextBoardMeeting,type BoardLocation,type BoardWorkGroup} from '@/lib/cms/board-work';
@@ -47,6 +48,7 @@ export function RoleOverview({board,actor,navigate}:Pick<BoardPageProps,'board'|
       <div className="bp-hero-mark" aria-hidden="true"><RoleIcon size={108}/></div>
     </section>
 
+    <VacanciesSummary compact/>
     <div className="bp-role-columns">
       <section className="bp-panel bp-stack bp-work-queue" aria-label="Werkvoorraad">
         <div className="bp-panel-head">
