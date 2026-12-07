@@ -56,6 +56,8 @@ export async function provisionDatabase(sql:any,password:string,onStage:(stage:P
     const [found]=await sql`select to_regclass(${'public.'+table}) is not null as present`;
     if(found.present)await sql`revoke update,delete on ${sql('public.'+table)} from duindorp_app`;
   }
+  const [mailAttachments]=await sql`select to_regclass('public.cms_sponsor_mail_attachments') is not null as present`;
+  if(mailAttachments.present){await sql`revoke update,delete,truncate on cms_sponsor_mail_attachments from duindorp_app`;await sql`grant update(removed_at) on cms_sponsor_mail_attachments to duindorp_app`;}
   const [paymentLinks]=await sql`select to_regclass('public.cms_invoice_payment_links') is not null as present`;
   if(paymentLinks.present)await sql`revoke delete,truncate on cms_invoice_payment_links from duindorp_app`;
   const [weeklyReminders]=await sql`select to_regclass('public.cms_sponsor_weekly_reminders') is not null as present`;

@@ -1,4 +1,5 @@
-const mailJobKinds=['auth-code-mail','mail','submission-mail','sponsor-concept-mail','sponsor-document-mail','sponsor-notification','donor-invoice-mail','newsletter-delivery','newsletter-dispatch','newsletter-provider','newsletter-unsubscribe'];
+import {SPONSOR_CONCEPT_MAIL_KINDS,SPONSOR_AGREEMENT_MAIL_KINDS} from './sponsor-mail-job-kinds';
+const mailJobKinds=['auth-code-mail','mail','submission-mail',...SPONSOR_CONCEPT_MAIL_KINDS,...SPONSOR_AGREEMENT_MAIL_KINDS,'sponsor-document-mail','sponsor-notification','donor-invoice-mail','newsletter-delivery','newsletter-dispatch','newsletter-provider','newsletter-unsubscribe'];
 const jobKinds=[...mailJobKinds,'sponsor-enquiry','sponsor-final-pdf','mollie-payment-verify','archive-media','sportlink-sync','news-analyze','news-import','image','sportlink-registration','publish','cache'];
 const jobStatuses=['pending','processing','done','failed','cancelled'];
 // last_error is untrusted: drivers/providers may include addresses or secrets.

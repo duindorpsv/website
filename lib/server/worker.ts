@@ -1,3 +1,4 @@
+import {isSponsorConceptMailJob,isSponsorAgreementMailJob} from './sponsor-mail-job-kinds';
 import {deliverSponsorConcept,markSponsorConceptExhausted} from './sponsor-concepts';
 import {deliverVacancyMail,markVacancyMailExhausted} from './vacancy-mail';
 import {deliverSponsorAgreementDelivery,markSponsorAgreementDeliveryExhausted} from './sponsor-agreement-composer';
@@ -51,8 +52,8 @@ export async function runOnce(workerId = crypto.randomUUID(),progress:WorkerProg
         else if(job.kind==='sponsor-enquiry')await processSponsorEnquiry(job.payload.submissionId);
         else if(job.kind==='sponsor-notification')await deliverSponsorReminder(job.payload.deliveryId,job.payload.reminderId);
         else if(job.kind==='sponsor-weekly-reminder')await deliverSponsorWeeklyReminder(job.payload.deliveryId);
-        else if(job.kind==='sponsor-concept-mail')await deliverSponsorConcept(job.payload.deliveryId);
-        else if(job.kind==='sponsor-agreement-delivery-mail')await deliverSponsorAgreementDelivery(job.payload.deliveryId);
+        else if(isSponsorConceptMailJob(job.kind))await deliverSponsorConcept(job.payload.deliveryId);
+        else if(isSponsorAgreementMailJob(job.kind))await deliverSponsorAgreementDelivery(job.payload.deliveryId);
         else if(job.kind==='sponsor-document-mail')await deliverSponsorDocumentMail(job.payload.deliveryId);
         else if(job.kind==='sponsor-final-pdf')await archiveSponsorAgreement(job.payload.agreementId,job.payload.actorId);
         else if(job.kind==='donor-invoice-mail')await deliverDonorInvoice(job.payload.invoiceId,job.payload.actorId,`<${job.operation_id}@duindorp.invalid>`);
@@ -137,9 +138,9 @@ export async function runOnce(workerId = crypto.randomUUID(),progress:WorkerProg
         const wait = Math.min(3600, 30 * 2 ** Math.max(0, job.attempts - 1));
         const code = error instanceof Error && 'code' in error ? String(error.code) : 'processing-failed';
         await sql `update cms_jobs set status=${permanent ? 'failed' : 'pending'},lease_until=null,lease_owner=null,last_error=${code.slice(0, 100)},run_at=now()+${wait}*interval '1 second' where id=${job.id} and lease_owner=${workerId} and status='processing'`;
-        if(permanent&&job.kind==='sponsor-concept-mail')await markSponsorConceptExhausted(job.payload.deliveryId,job.id);
+        if(permanent&&isSponsorConceptMailJob(job.kind))await markSponsorConceptExhausted(job.payload.deliveryId,job.id);
         if(permanent&&job.kind==='vacancy-mail')await markVacancyMailExhausted(job.payload.deliveryId,job.id);
-        if(permanent&&job.kind==='sponsor-agreement-delivery-mail')await markSponsorAgreementDeliveryExhausted(job.payload.deliveryId,job.id);
+        if(permanent&&isSponsorAgreementMailJob(job.kind))await markSponsorAgreementDeliveryExhausted(job.payload.deliveryId,job.id);
         if(permanent&&job.kind==='sponsor-document-mail')await markSponsorDocumentMailExhausted(job.payload.deliveryId,job.id);
         if(permanent&&job.kind==='sponsor-weekly-reminder')await markSponsorWeeklyReminderExhausted(job.payload.deliveryId,job.id);
         if (job.kind === 'submission-mail')

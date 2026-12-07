@@ -3,3 +3,11 @@
 .sct-template-actions{display:flex;flex-wrap:wrap;align-items:center;justify-content:flex-end;gap:8px}.sct-template-actions>.cms-button{flex:none}@media(max-width:650px){.sct-template-actions{justify-content:flex-start}}
 
 fieldset.sct-root{border:0;padding:0;margin:0;min-width:0}
+
+.sct-list{min-width:0}
+.sct-list>button>svg,.sct-list-head>svg{flex:none}
+.sct-list strong,.sct-list small,.sct-unsaved{overflow-wrap:anywhere}
+.sct-list>nav[aria-label^="Paginering"]{width:100%;margin:0;padding:16px 12px;border-bottom:1px solid var(--sct-line);gap:12px}
+.sct-list-note{width:100%;min-width:0;flex-basis:100%}
+.sct-editor-head>div:first-child{min-width:0;overflow-wrap:anywhere}
+@media(max-width:600px){.sct-editor-head{flex-wrap:wrap}.sct-codebar>label{flex-wrap:wrap}.sct-codebar>label>select{max-width:100%}}

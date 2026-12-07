@@ -1,3 +1,4 @@
+import {validateSponsorTemplateAttachments} from './sponsor-mail-attachments';
 import {domainCommandVersionKey} from '../cms/domain-commands';
 import {queueSponsorDocumentMail} from './sponsor-document-mail';
 import {queueSponsorReminder} from './sponsor-reminders';
@@ -162,6 +163,7 @@ export async function workspaceCommands(request:Request,value:unknown,portal=fal
    if(name==='saveDirectoryGuardian'){
     const value=args[0],old=state.directory!.guardians.find(g=>g.id===value.id);value.requestedBy=old?.requestedBy||p.id;value.requestedAt=old?.requestedAt||new Date().toISOString();
    }
+   if(name==='saveSponsorContractTemplate'&&args[0].attachments!==undefined)args[0].attachments=await validateSponsorTemplateAttachments(tx,args[0].attachments);
    if(name==='saveSponsor'){
     const value=args[0],old=before.state.sponsorship!.sponsors.find(company=>company.id===value.id),profileKeys=['name','description','website','logoUrl'] as const;
     if((old?.publicEnabled||false)!==value.publicEnabled||value.publicEnabled&&(!old||old.publicFrom!==value.publicFrom||old.publicUntil!==value.publicUntil||profileKeys.some(key=>old.publicProfile[key]!==value.publicProfile[key])))requireWrite(p,'sponsors','publish');

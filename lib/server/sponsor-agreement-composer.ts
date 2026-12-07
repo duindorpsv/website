@@ -1,3 +1,6 @@
+import {SPONSOR_AGREEMENT_MAIL_KINDS,sponsorAgreementMailJobKind} from './sponsor-mail-job-kinds';
+import {defaultSponsorMailAttachments,freezeSponsorMailAttachments,frozenSponsorMailAttachments,type FrozenSponsorMailAttachment} from './sponsor-mail-attachments';
+import {sponsorMailAttachmentIdsSchema} from '../cms/sponsor-mail-attachments';
 import {createHash,randomUUID} from 'node:crypto';
 import {z} from 'zod';
 import {enrichResendDeliveries} from './resend-status';
@@ -23,7 +26,7 @@ const id=z.string().min(1).max(191).regex(/^[a-zA-Z0-9][a-zA-Z0-9._:-]*$/);
 const targetSchema=z.object({proposalId:id.optional(),agreementId:id.optional(),deliveryId:id.optional()}).strict().refine(value=>!!(value.proposalId||value.agreementId||value.deliveryId),'Kies een sponsordocument.');
 const currentTarget=z.object({proposalId:id.optional(),agreementId:id.optional()}).strict().refine(value=>Number(!!value.proposalId)+Number(!!value.agreementId)===1,'Kies één concept of overeenkomst.');
 const inputSchema=z.discriminatedUnion('action',[
- z.object({action:z.literal('create'),operationId:z.string().uuid(),target:currentTarget,expectedHash:z.string().regex(/^[a-f0-9]{64}$/),recipient:z.string().trim().toLowerCase().email().max(254),subject:z.string().min(1).max(180).refine(value=>!!value.trim()&&!/[\r\n]/.test(value),'Gebruik een onderwerp zonder regeleinden.'),message:z.string().max(5000)}).strict(),
+ z.object({attachmentIds:sponsorMailAttachmentIdsSchema.optional(),action:z.literal('create'),operationId:z.string().uuid(),target:currentTarget,expectedHash:z.string().regex(/^[a-f0-9]{64}$/),recipient:z.string().trim().toLowerCase().email().max(254),subject:z.string().min(1).max(180).refine(value=>!!value.trim()&&!/[\r\n]/.test(value),'Gebruik een onderwerp zonder regeleinden.'),message:z.string().max(5000)}).strict(),
  z.object({action:z.literal('retry'),operationId:z.string().uuid(),deliveryId:z.string().uuid()}).strict()
 ]);
 const binaryHash=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
@@ -44,7 +47,7 @@ export async function readSponsorAgreementComposer(request:Request){
   try{source=getSponsorAgreementDeliverySource(state,p.id,target);html=getSponsorAgreementDeliveryHtml(state,p.id,target,new URL('/fonts/club-font-9.ttf',env().APP_BASE_URL).href);}catch(reason){error=reason instanceof Error?reason.message:'Dit document is niet beschikbaar.';}
   const rows=state.sponsorship!.agreementDeliveries||[],selected=target.deliveryId?rows.find(row=>row.id===target.deliveryId):undefined,agreementId=source?.agreementId||target.agreementId||selected?.agreementId,proposalId=source?.proposalId||target.proposalId;
   const deliveries=rows.filter(row=>agreementId?row.agreementId===agreementId:proposalId?row.proposalId===proposalId:false);
-  return {source,html,error,deliveries:await enrichResendDeliveries<SponsorAgreementDelivery>(tx,deliveries,'sponsor-agreement-delivery-')};
+  return {source,html,error,defaultAttachments:source?await defaultSponsorMailAttachments(tx,source.sponsorId,source.agreementId?{agreementId:source.agreementId}:{proposalId:source.proposalId}):[],deliveries:await enrichResendDeliveries<SponsorAgreementDelivery>(tx,deliveries,'sponsor-agreement-delivery-')};
  });
 }
 /** A matching existing account is eligible only through its actual company membership. */
@@ -70,18 +73,19 @@ export async function requestSponsorAgreementDelivery(request:Request,value:unkn
   const [old]=await tx`select actor_id,request_hash,result from cms_domain_operations where id=${input.operationId}::uuid`;
   if(old){if(old.actor_id!==p.id||old.request_hash!==requestHash)throw new CmsError('operation-conflict','Dit verzoeknummer is al gebruikt.',409);const [current]=await tx`select status from cms_sponsor_agreement_deliveries where id=${old.result.id}`;return {...old.result,...(current?{status:current.status}:{})};}
   await workspaceRate('sponsor:agreement-composer:'+p.id,50,3600,tx);
-  let deliveryId:string,agreementId:string;
+  let deliveryId:string,agreementId:string,extras:FrozenSponsorMailAttachment[]=[];
   if(input.action==='retry'){
    const [row]=await tx`select * from cms_sponsor_agreement_deliveries where id=${input.deliveryId}`;
    if(!row)throw new CmsError('missing','Deze overeenkomstverzending bestaat niet.',404);
    await currentAgreement(tx,row);
    if(row.status!=='failed')throw new CmsError('agreement-mail-retry','Alleen een mislukte verzending kan opnieuw worden aangeboden. Kies voor een nieuw persoonlijk bericht een nieuwe verzending.',409);
    if(retryWindowExpired(row))throw retryWindowError();
-   deliveryId=row.id;agreementId=row.agreement_id;
+   deliveryId=row.id;agreementId=row.agreement_id;extras=row.extra_attachments;
    await tx`update cms_sponsor_agreement_deliveries set status='queued',last_error='',requested_by=${p.id} where id=${deliveryId}`;
   }else{
    const before=await readDomainStore(tx,p),state=structuredClone(before.state);let source:SponsorAgreementDeliverySource;
    try{source=getSponsorAgreementDeliverySource(state,p.id,input.target);}catch(reason){asValidation(reason);}
+   extras=await freezeSponsorMailAttachments(tx,source.sponsorId,input.target,input.attachmentIds);
    if(source.documentHash!==input.expectedHash)throw new CmsError('agreement-preview-conflict','Het concept of de bedrijfs-/clubgegevens zijn gewijzigd. Bekijk eerst de nieuwste overeenkomst.',409);
    if(!source.agreementId){
     try{withDomainIds(input.operationId,0,()=>createSponsorAgreementFromDraft(state,p.id,source.proposalId,input.expectedHash));}catch(reason){asValidation(reason);}
@@ -96,9 +100,9 @@ export async function requestSponsorAgreementDelivery(request:Request,value:unkn
    uploaded.push(key);await putObject(key,bytes,'application/pdf');
    await tx`insert into cms_sponsor_files(id,sponsor_id,agreement_id,kind,storage_key,file_hash,bytes,mime,name,document_hash,created_by) values (${fileId},${source.sponsorId},${agreementId},'agreement-delivery',${key},${binaryHash(bytes)},${bytes.length},'application/pdf',${'Sponsorovereenkomst-'+source.agreementNumber+'.pdf'},${source.documentHash},${p.id})`;
    const signerId=await knownSigner(tx,source.sponsorId,input.recipient),snapshotBytes=source.snapshotBytes||JSON.stringify(source.snapshot);
-   await tx`insert into cms_sponsor_agreement_deliveries(id,agreement_id,proposal_id,sponsor_id,agreement_number,document_version,snapshot_bytes,document_hash,file_id,recipient,subject,message,signer_user_id,created_by,requested_by) values (${deliveryId},${agreementId},${source.proposalId},${source.sponsorId},${source.agreementNumber},${source.version},${snapshotBytes},${source.documentHash},${fileId},${input.recipient},${input.subject},${input.message},${signerId},${p.id},${p.id})`;
+   await tx`insert into cms_sponsor_agreement_deliveries(id,agreement_id,proposal_id,sponsor_id,agreement_number,document_version,snapshot_bytes,document_hash,file_id,recipient,subject,message,signer_user_id,created_by,requested_by,extra_attachments) values (${deliveryId},${agreementId},${source.proposalId},${source.sponsorId},${source.agreementNumber},${source.version},${snapshotBytes},${source.documentHash},${fileId},${input.recipient},${input.subject},${input.message},${signerId},${p.id},${p.id},${tx.json(extras)})`;
   }
-  await tx`insert into cms_jobs(id,operation_id,kind,payload) values (${randomUUID()},${'sponsor-agreement-delivery-'+deliveryId+'-'+input.operationId},'sponsor-agreement-delivery-mail',${tx.json({deliveryId})}) on conflict(operation_id) do nothing`;
+  await tx`insert into cms_jobs(id,operation_id,kind,payload) values (${randomUUID()},${'sponsor-agreement-delivery-'+deliveryId+'-'+input.operationId},${sponsorAgreementMailJobKind(extras)},${tx.json({deliveryId})}) on conflict(operation_id) do nothing`;
   await tx`insert into cms_audit(id,actor_id,action,record_id,request_id,metadata) values (${randomUUID()},${p.id},${input.action==='retry'?'sponsor-agreement-delivery-retry':'sponsor-agreement-delivery-queued'},null,${input.operationId},${tx.json({deliveryId,agreementId})})`;
   await tx`update cms_domain_revision set version=version+1 where id=true`;
   const result={ok:true,id:deliveryId,agreementId,status:'queued'};await tx`insert into cms_domain_operations(id,actor_id,request_hash,result) values (${input.operationId}::uuid,${p.id},${requestHash},${tx.json(result)})`;return result;
@@ -127,7 +131,7 @@ export async function deliverSponsorAgreementDelivery(deliveryId:string){
    const [signingLink]=await tx`select * from cms_sponsor_signing_links where source_kind='agreement-delivery' and delivery_id=${deliveryId}`;
    if(!signingLink||signingLink.revoked_at||signingLink.consumed_at||new Date(signingLink.expires_at).getTime()<=Date.now())throw new CmsError('signing-link-invalid','Maak een nieuwe verzending voor een geldige ondertekenlink.',409);
    const text=(row.message.trim()?row.message:'Hierbij ontvang je de sponsorovereenkomst van Duindorp SV als PDF-bijlage.')+'\n\n'+sponsorSigningMailInstruction(signingLink);
-   const receipts=await sponsorMail(row.recipient,row.subject,text,'sponsor-agreement-delivery-'+deliveryId,sponsorSigningMailLink(signingLink),[{filename:'Duindorp-SV-Sponsorovereenkomst-'+row.agreement_number.replace(/[^a-zA-Z0-9._-]/g,'-')+'.pdf',content:Buffer.from(bytes).toString('base64')}]);
+   const receipts=await sponsorMail(row.recipient,row.subject,text,'sponsor-agreement-delivery-'+deliveryId,sponsorSigningMailLink(signingLink),[{filename:'Duindorp-SV-Sponsorovereenkomst-'+row.agreement_number.replace(/[^a-zA-Z0-9._-]/g,'-')+'.pdf',content:Buffer.from(bytes).toString('base64')},...await frozenSponsorMailAttachments(tx,row.sponsor_id,row.extra_attachments)]);
    await tx`update cms_sponsor_agreement_deliveries set status='accepted',accepted_at=now(),provider_id=${receipts[0]}::uuid,last_error='' where id=${deliveryId}`;
    await tx`update cms_domain_revision set version=version+1 where id=true`;
    await tx`insert into cms_audit(id,actor_id,action,record_id,request_id,metadata) values (${randomUUID()},null,'sponsor-agreement-delivery-accepted',null,${deliveryId},${tx.json({deliveryId,agreementId:row.agreement_id,providerIds:receipts})})`;
@@ -135,7 +139,7 @@ export async function deliverSponsorAgreementDelivery(deliveryId:string){
  }catch(error){await sql.begin(async tx=>{await workspaceLocks(tx);await tx`update cms_sponsor_agreement_deliveries set status='failed',last_error='De mailprovider heeft de e-mail niet bevestigd. Een retry gebruikt dezelfde overeenkomst en PDF.' where id=${deliveryId} and status not in ('accepted','cancelled')`;await tx`update cms_domain_revision set version=version+1 where id=true`;});throw error;}
 }
 export async function markSponsorAgreementDeliveryExhausted(deliveryId:string,jobId:string){await sqlClient().begin(async tx=>{
- await workspaceLocks(tx);const changed=await tx`update cms_sponsor_agreement_deliveries set status='failed',last_error='De verzendtaak kon niet worden afgerond. Probeer dezelfde verzending opnieuw.' where id=${deliveryId} and status not in ('accepted','cancelled') and not exists(select 1 from cms_jobs where kind='sponsor-agreement-delivery-mail' and payload->>'deliveryId'=${deliveryId} and id<>${jobId} and status in ('pending','processing')) returning id`;
+ await workspaceLocks(tx);const changed=await tx`update cms_sponsor_agreement_deliveries set status='failed',last_error='De verzendtaak kon niet worden afgerond. Probeer dezelfde verzending opnieuw.' where id=${deliveryId} and status not in ('accepted','cancelled') and not exists(select 1 from cms_jobs where kind in ${tx(SPONSOR_AGREEMENT_MAIL_KINDS)} and payload->>'deliveryId'=${deliveryId} and id<>${jobId} and status in ('pending','processing')) returning id`;
  if(changed.length)await tx`update cms_domain_revision set version=version+1 where id=true`;
 });}
 export async function sponsorAgreementComposerPdf(request:Request){

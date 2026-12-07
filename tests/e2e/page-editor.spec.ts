@@ -2,6 +2,7 @@ import {test,expect} from '@playwright/test';
 import {readFileSync} from 'node:fs';
 import {loginWithEmailCode} from './login-fixture';
 import type {CmsDoc} from '../../lib/cms/types';
+import type {Editor} from '@tiptap/core';
 const plainText=(node:CmsDoc):string=>node.text||(node.content||[]).map(plainText).join('');
 
 const owner=JSON.parse(readFileSync('.runtime/e2e-account.json','utf8'));
@@ -29,10 +30,29 @@ test('page editor preserves untouched live content and persists rich text edits'
  expect((await page.request.get('/api/cms/pages/'+id).then(response=>response.json())).version).toBe(publishedVersion);
  const paragraph=composer.locator('.pb-rich-content p');
  await paragraph.click();await expect(page.locator('.ProseMirror')).toBeFocused();
- await page.keyboard.press('Home');await page.keyboard.press('Shift+End');
+ const editor=page.locator('.ProseMirror');
+ const selectText=async(expected:string)=>{
+  // Select this textblock explicitly: visual-line keys in nested NodeViews can
+  // leave no selection, while selecting the document includes layout nodes.
+  await editor.evaluate((element,text)=>{
+   const active=(element as HTMLElement&{editor:Editor}).editor;
+   let range:{from:number;to:number}|undefined;
+   active.state.doc.descendants((node,position)=>{
+    if(node.isTextblock&&node.textContent===text)range={from:position+1,to:position+1+node.content.size};
+   });
+   if(!range)throw new Error('De verwachte tekstalinea ontbreekt.');
+   active.chain().focus().setTextSelection(range).run();
+  },expected);
+  await expect(editor).toBeFocused();
+  await expect.poll(()=>editor.evaluate(element=>{
+   const {state}=(element as HTMLElement&{editor:Editor}).editor,selection=state.selection;
+   return {text:state.doc.textBetween(selection.from,selection.to,''),from:selection.$from.parent.type.name,to:selection.$to.parent.type.name,sameBlock:selection.$from.sameParent(selection.$to)};
+  })).toEqual({text:expected,from:'paragraph',to:'paragraph',sameBlock:true});
+ };
+ await selectText('Bestaande pagina-inhoud.');
  const text='Nieuwe tekst zonder verdwenen letters.';
  await page.keyboard.type(text);await expect(paragraph).toHaveText(text);
- await page.keyboard.press('Home');await page.keyboard.press('Shift+End');
+ await selectText(text);
  await page.getByRole('button',{name:'Onderstrepen',exact:true}).click();
  await page.getByRole('button',{name:'Centreren',exact:true}).click();
  await page.getByRole('combobox',{name:'Tekststijl',exact:true}).selectOption('3');
