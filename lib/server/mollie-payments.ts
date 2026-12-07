@@ -95,7 +95,7 @@ export async function readInvoicePayment(request:Request){
  return sqlClient().begin(async tx=>{
   const p=await freshActor(tx,actor);right(p,input.sourceKind);await source(tx,input.sourceKind,input.sourceId,false,true);
   const config=await readMollieConfiguration(tx),mode=config.settings.mode;
-  const [attempt]=await tx`select a.*,bool_or(a.status='review' or a.error_code='financial-review-required' or a.review_reason is not null) over() as financial_review,max(a.review_reason) over() as financial_review_reason,j.payload->>'webhookReceivedAt' as webhook_received_at from cms_mollie_payment_attempts a left join cms_jobs j on j.operation_id='mollie-payment-verify-'||a.id and j.kind='mollie-payment-verify' where a.source_kind=${input.sourceKind} and a.source_id=${input.sourceId} and a.snapshot_bytes::jsonb->>'mode'=${mode} order by a.created_at desc,a.id desc limit 1`;
+  const [attempt]=await tx`select a.*,bool_or(a.status='review' or a.error_code='financial-review-required' or a.review_reason is not null or (a.status in ('failed','canceled','expired') and a.provider_status='paid')) over() as financial_review,max(coalesce(a.review_reason,case when a.status in ('failed','canceled','expired') and a.provider_status='paid' then 'attempt-conflict' end)) over() as financial_review_reason,j.payload->>'webhookReceivedAt' as webhook_received_at from cms_mollie_payment_attempts a left join cms_jobs j on j.operation_id='mollie-payment-verify-'||a.id and j.kind='mollie-payment-verify' where a.source_kind=${input.sourceKind} and a.source_id=${input.sourceId} and a.snapshot_bytes::jsonb->>'mode'=${mode} order by a.created_at desc,a.id desc limit 1`;
   let enabled=false,reason='';
   try{const resolved=await resolveMollieServerRoute(sourceStream(input.sourceKind),mode,tx);enabled=resolved.settings.environments[mode].paymentsEnabled;reason=enabled?'':'Activeer online betalen bij de Mollie-instellingen.';}
   catch(error){if(!(error instanceof CmsError))throw error;reason=error.message;}
@@ -148,7 +148,11 @@ export async function processMollieWebhook(providerId:string){
    const payment=await retrieveMolliePayment(frozen,credential,providerId,fetch,legacyReview);
    const verified=verifyMolliePayment(frozen,credential,payment,providerId);
    const [invoice]=await tx`select data from cms_sponsor_records where id=${frozen.source.id} and kind=${frozen.source.kind==='donors'?'donorInvoices':'invoices'} for update`;
-   let review=verified.review||current.status==='review'||!!current.review_reason,reviewReason=current.review_reason||null,recoveredLegacyReview=false;
+   // Older versions kept a terminal status beside a late paid observation only
+   // when another checkout existed. This is actual historical conflict evidence,
+   // even if a subsequent API failure overwrote its generic error code.
+   const previousConflict=closedPaymentStatuses.has(current.status)&&current.provider_status==='paid';
+   let review=verified.review||current.status==='review'||!!current.review_reason||current.error_code==='financial-review-required'||previousConflict,reviewReason=current.review_reason||(previousConflict?'attempt-conflict':null),recoveredLegacyReview=false;
    if(verified.review)reviewReason||='reversal';
    if(legacyReview&&verified.status==='paid'&&!verified.review){
     if(!invoice||invoice.data.status!=='open'||invoice.data.number!==frozen.source.number||invoice.data.totalCents!==frozen.source.amountCents)reviewReason='invoice-mismatch';
