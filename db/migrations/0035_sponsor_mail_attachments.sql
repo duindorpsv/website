@@ -68,3 +68,19 @@ BEGIN
   CREATE POLICY duindorp_backend ON cms_sponsor_mail_attachments TO duindorp_app USING(true) WITH CHECK(true);
  END IF;
 END $backend$;
+--> statement-breakpoint
+-- A rolled-back web release may request a retry using its old task kind. Route
+-- that request away from workers which cannot preserve supplementary files.
+CREATE FUNCTION cms_route_sponsor_attachment_mail_job() RETURNS trigger LANGUAGE plpgsql SECURITY INVOKER SET search_path=pg_catalog,public AS $body$
+BEGIN
+ IF NEW.kind='sponsor-concept-mail' AND EXISTS(
+  SELECT 1 FROM cms_sponsor_concepts c WHERE c.id=NEW.payload->>'deliveryId' AND jsonb_array_length(c.extra_attachments)>0
+ ) THEN NEW.kind:='sponsor-concept-mail-attachments-v1';
+ ELSIF NEW.kind='sponsor-agreement-delivery-mail' AND EXISTS(
+  SELECT 1 FROM cms_sponsor_agreement_deliveries d WHERE d.id=NEW.payload->>'deliveryId' AND jsonb_array_length(d.extra_attachments)>0
+ ) THEN NEW.kind:='sponsor-agreement-delivery-mail-attachments-v1';
+ END IF;
+ RETURN NEW;
+END $body$;
+CREATE TRIGGER sponsor_attachment_mail_job_route BEFORE INSERT ON cms_jobs FOR EACH ROW EXECUTE FUNCTION cms_route_sponsor_attachment_mail_job();
+REVOKE ALL ON FUNCTION cms_route_sponsor_attachment_mail_job() FROM PUBLIC,anon,authenticated,service_role;

@@ -13,3 +13,5 @@ Bestanden uit een template of verzending weglaten vernietigt de bijlagen van eer
 ## Beheer en uitrol
 
 Drizzle-migratie `0035` voegt de private bijlageregistratie en de vaste bijlageselectie op beide soorten verzendingen toe. De normale productieprocedure voert deze migratie en de databaseprovisionering uit voor de webapp en worker. Er is geen afzonderlijke handmatige migratiestap.
+
+Verzendingen met extra bijlagen krijgen een eigen taaksoort. Ook een herhaalverzoek vanuit een oudere webversie wordt door de database naar die taaksoort omgezet. Daardoor kan een oudere worker tijdens vervanging of terugrol de extra bestanden niet stilzwijgend overslaan; verwerking wacht dan op de nieuwe worker.

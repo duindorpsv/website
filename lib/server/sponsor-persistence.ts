@@ -1,3 +1,4 @@
+import {SPONSOR_CONCEPT_MAIL_KINDS,SPONSOR_AGREEMENT_MAIL_KINDS} from './sponsor-mail-job-kinds';
 import type {CmsPerson,CmsState} from '../cms/types';
 import {donorEntitySchemas,sponsorshipEntitySchemas} from '../cms/sponsorship-schema';
 import {directorySchema} from '../cms/directory-schema';
@@ -41,8 +42,8 @@ async function retireSponsorDocumentIntents(tx:any,p:Principal,before:DomainStor
  await tx`update cms_sponsor_deliveries set status='cancelled' where reference_id in ${tx(references)} and status in ('queued','failed')`;
  await tx`update cms_jobs set status='cancelled',lease_until=null,lease_owner=null where status in ('pending','processing') and (
   kind in ('sponsor-notification','sponsor-document-mail') and payload->>'deliveryId' in (select id from cms_sponsor_deliveries where reference_id in ${tx(references)})
-  or kind='sponsor-concept-mail' and payload->>'deliveryId' in (select id::text from cms_sponsor_concepts where proposal_id in ${tx(references)})
-  or kind='sponsor-agreement-delivery-mail' and payload->>'deliveryId' in (select id::text from cms_sponsor_agreement_deliveries where agreement_id in ${tx(references)})
+  or kind in ${tx(SPONSOR_CONCEPT_MAIL_KINDS)} and payload->>'deliveryId' in (select id::text from cms_sponsor_concepts where proposal_id in ${tx(references)})
+  or kind in ${tx(SPONSOR_AGREEMENT_MAIL_KINDS)} and payload->>'deliveryId' in (select id::text from cms_sponsor_agreement_deliveries where agreement_id in ${tx(references)})
  )`;
  for(const row of [...proposals,...agreements])await tx`insert into cms_audit(id,actor_id,action,record_id,request_id,metadata) values (${crypto.randomUUID()},${p.id},${row.supersededByProposalId?'sponsor-document-revised':'sponsor-document-withdrawn'},null,${requestId},${tx.json({sourceId:row.id,sponsorId:row.sponsorId,...(row.supersededByProposalId?{revisionProposalId:row.supersededByProposalId}:{})})})`;
 }
@@ -186,7 +187,7 @@ export async function persistDomainStore(tx:any,p:Principal,before:DomainStore,s
   await tx`update cms_sponsor_deliveries set status='cancelled' where sponsor_id=${company.id} and status in ('queued','failed')`;
   await tx`update cms_sponsor_concepts set status='cancelled',last_error='De relatie is verwijderd.' where sponsor_id=${company.id} and status in ('queued','failed')`;
   await tx`update cms_sponsor_agreement_deliveries set status='cancelled',last_error='De relatie is verwijderd.' where sponsor_id=${company.id} and status in ('queued','failed')`;
-  await tx`update cms_jobs set status='cancelled',lease_until=null,lease_owner=null where status in ('pending','processing') and kind in ('sponsor-notification','sponsor-document-mail','sponsor-concept-mail','sponsor-agreement-delivery-mail') and (payload->>'deliveryId' in (select id from cms_sponsor_deliveries where sponsor_id=${company.id}) or payload->>'deliveryId' in (select id from cms_sponsor_concepts where sponsor_id=${company.id}) or payload->>'deliveryId' in (select id from cms_sponsor_agreement_deliveries where sponsor_id=${company.id}))`;
+  await tx`update cms_jobs set status='cancelled',lease_until=null,lease_owner=null where status in ('pending','processing') and kind in ${tx(['sponsor-notification','sponsor-document-mail',...SPONSOR_CONCEPT_MAIL_KINDS,...SPONSOR_AGREEMENT_MAIL_KINDS])} and (payload->>'deliveryId' in (select id from cms_sponsor_deliveries where sponsor_id=${company.id}) or payload->>'deliveryId' in (select id from cms_sponsor_concepts where sponsor_id=${company.id}) or payload->>'deliveryId' in (select id from cms_sponsor_agreement_deliveries where sponsor_id=${company.id}))`;
   await tx`insert into cms_audit(id,actor_id,action,record_id,request_id,metadata) values (${crypto.randomUUID()},${p.id},'deleteSponsor',null,${requestId},${tx.json({sponsorId:company.id,name:company.name,archivedDocuments:true})})`;
  }
  await tx`insert into cms_audit(id,actor_id,action,record_id,request_id,metadata) values (${crypto.randomUUID()},${p.id},'private-workspace-update',null,${requestId},${tx.json({})})`;

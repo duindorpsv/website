@@ -1,4 +1,5 @@
-import {defaultSponsorMailAttachments,freezeSponsorMailAttachments,frozenSponsorMailAttachments} from './sponsor-mail-attachments';
+import {SPONSOR_AGREEMENT_MAIL_KINDS,sponsorAgreementMailJobKind} from './sponsor-mail-job-kinds';
+import {defaultSponsorMailAttachments,freezeSponsorMailAttachments,frozenSponsorMailAttachments,type FrozenSponsorMailAttachment} from './sponsor-mail-attachments';
 import {sponsorMailAttachmentIdsSchema} from '../cms/sponsor-mail-attachments';
 import {createHash,randomUUID} from 'node:crypto';
 import {z} from 'zod';
@@ -72,19 +73,19 @@ export async function requestSponsorAgreementDelivery(request:Request,value:unkn
   const [old]=await tx`select actor_id,request_hash,result from cms_domain_operations where id=${input.operationId}::uuid`;
   if(old){if(old.actor_id!==p.id||old.request_hash!==requestHash)throw new CmsError('operation-conflict','Dit verzoeknummer is al gebruikt.',409);const [current]=await tx`select status from cms_sponsor_agreement_deliveries where id=${old.result.id}`;return {...old.result,...(current?{status:current.status}:{})};}
   await workspaceRate('sponsor:agreement-composer:'+p.id,50,3600,tx);
-  let deliveryId:string,agreementId:string;
+  let deliveryId:string,agreementId:string,extras:FrozenSponsorMailAttachment[]=[];
   if(input.action==='retry'){
    const [row]=await tx`select * from cms_sponsor_agreement_deliveries where id=${input.deliveryId}`;
    if(!row)throw new CmsError('missing','Deze overeenkomstverzending bestaat niet.',404);
    await currentAgreement(tx,row);
    if(row.status!=='failed')throw new CmsError('agreement-mail-retry','Alleen een mislukte verzending kan opnieuw worden aangeboden. Kies voor een nieuw persoonlijk bericht een nieuwe verzending.',409);
    if(retryWindowExpired(row))throw retryWindowError();
-   deliveryId=row.id;agreementId=row.agreement_id;
+   deliveryId=row.id;agreementId=row.agreement_id;extras=row.extra_attachments;
    await tx`update cms_sponsor_agreement_deliveries set status='queued',last_error='',requested_by=${p.id} where id=${deliveryId}`;
   }else{
    const before=await readDomainStore(tx,p),state=structuredClone(before.state);let source:SponsorAgreementDeliverySource;
    try{source=getSponsorAgreementDeliverySource(state,p.id,input.target);}catch(reason){asValidation(reason);}
-   const extras=await freezeSponsorMailAttachments(tx,source.sponsorId,input.target,input.attachmentIds);
+   extras=await freezeSponsorMailAttachments(tx,source.sponsorId,input.target,input.attachmentIds);
    if(source.documentHash!==input.expectedHash)throw new CmsError('agreement-preview-conflict','Het concept of de bedrijfs-/clubgegevens zijn gewijzigd. Bekijk eerst de nieuwste overeenkomst.',409);
    if(!source.agreementId){
     try{withDomainIds(input.operationId,0,()=>createSponsorAgreementFromDraft(state,p.id,source.proposalId,input.expectedHash));}catch(reason){asValidation(reason);}
@@ -101,7 +102,7 @@ export async function requestSponsorAgreementDelivery(request:Request,value:unkn
    const signerId=await knownSigner(tx,source.sponsorId,input.recipient),snapshotBytes=source.snapshotBytes||JSON.stringify(source.snapshot);
    await tx`insert into cms_sponsor_agreement_deliveries(id,agreement_id,proposal_id,sponsor_id,agreement_number,document_version,snapshot_bytes,document_hash,file_id,recipient,subject,message,signer_user_id,created_by,requested_by,extra_attachments) values (${deliveryId},${agreementId},${source.proposalId},${source.sponsorId},${source.agreementNumber},${source.version},${snapshotBytes},${source.documentHash},${fileId},${input.recipient},${input.subject},${input.message},${signerId},${p.id},${p.id},${tx.json(extras)})`;
   }
-  await tx`insert into cms_jobs(id,operation_id,kind,payload) values (${randomUUID()},${'sponsor-agreement-delivery-'+deliveryId+'-'+input.operationId},'sponsor-agreement-delivery-mail',${tx.json({deliveryId})}) on conflict(operation_id) do nothing`;
+  await tx`insert into cms_jobs(id,operation_id,kind,payload) values (${randomUUID()},${'sponsor-agreement-delivery-'+deliveryId+'-'+input.operationId},${sponsorAgreementMailJobKind(extras)},${tx.json({deliveryId})}) on conflict(operation_id) do nothing`;
   await tx`insert into cms_audit(id,actor_id,action,record_id,request_id,metadata) values (${randomUUID()},${p.id},${input.action==='retry'?'sponsor-agreement-delivery-retry':'sponsor-agreement-delivery-queued'},null,${input.operationId},${tx.json({deliveryId,agreementId})})`;
   await tx`update cms_domain_revision set version=version+1 where id=true`;
   const result={ok:true,id:deliveryId,agreementId,status:'queued'};await tx`insert into cms_domain_operations(id,actor_id,request_hash,result) values (${input.operationId}::uuid,${p.id},${requestHash},${tx.json(result)})`;return result;
@@ -138,7 +139,7 @@ export async function deliverSponsorAgreementDelivery(deliveryId:string){
  }catch(error){await sql.begin(async tx=>{await workspaceLocks(tx);await tx`update cms_sponsor_agreement_deliveries set status='failed',last_error='De mailprovider heeft de e-mail niet bevestigd. Een retry gebruikt dezelfde overeenkomst en PDF.' where id=${deliveryId} and status not in ('accepted','cancelled')`;await tx`update cms_domain_revision set version=version+1 where id=true`;});throw error;}
 }
 export async function markSponsorAgreementDeliveryExhausted(deliveryId:string,jobId:string){await sqlClient().begin(async tx=>{
- await workspaceLocks(tx);const changed=await tx`update cms_sponsor_agreement_deliveries set status='failed',last_error='De verzendtaak kon niet worden afgerond. Probeer dezelfde verzending opnieuw.' where id=${deliveryId} and status not in ('accepted','cancelled') and not exists(select 1 from cms_jobs where kind='sponsor-agreement-delivery-mail' and payload->>'deliveryId'=${deliveryId} and id<>${jobId} and status in ('pending','processing')) returning id`;
+ await workspaceLocks(tx);const changed=await tx`update cms_sponsor_agreement_deliveries set status='failed',last_error='De verzendtaak kon niet worden afgerond. Probeer dezelfde verzending opnieuw.' where id=${deliveryId} and status not in ('accepted','cancelled') and not exists(select 1 from cms_jobs where kind in ${tx(SPONSOR_AGREEMENT_MAIL_KINDS)} and payload->>'deliveryId'=${deliveryId} and id<>${jobId} and status in ('pending','processing')) returning id`;
  if(changed.length)await tx`update cms_domain_revision set version=version+1 where id=true`;
 });}
 export async function sponsorAgreementComposerPdf(request:Request){

@@ -9,7 +9,7 @@ import {workspaceCommands} from '../../lib/server/sponsor-commands';
 import {workspaceRead} from '../../lib/server/sponsor-workspace';
 import {readSponsorConcepts,requestSponsorConcept,deliverSponsorConcept} from '../../lib/server/sponsor-concepts';
 import {readSponsorAgreementComposer,requestSponsorAgreementDelivery,deliverSponsorAgreementDelivery} from '../../lib/server/sponsor-agreement-composer';
-import {getSponsorBusinessDetails,createDefaultSponsorContractTemplate} from '../../lib/cms/sponsorship';
+import {getSponsorBusinessDetails,createDefaultSponsorContractTemplate,readSponsorContractTemplates} from '../../lib/cms/sponsorship';
 import {GET,POST,DELETE} from '../../app/api/sponsorship/[...path]/route';
 import {getObject,putObject} from '../../lib/server/storage';
 import type {Sponsor} from '../../lib/cms/sponsorship-types';
@@ -19,6 +19,7 @@ assertLocalSupabaseTests();const sql=sqlClient();after(closeDb);
 const base=process.env.APP_BASE_URL!,origin=new URL(base).origin,agent='mail-attachment-test-'+crypto.randomUUID();
 const hash=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
 const pdf=(text:string)=>Buffer.from('%PDF-1.4\n% Fictitious private attachment '+text+'\n%%EOF\n');
+const mailKinds=['sponsor-concept-mail','sponsor-agreement-delivery-mail','sponsor-concept-mail-attachments-v1','sponsor-agreement-delivery-mail-attachments-v1'];
 function request(cookie:string,path='/api/cms/sponsor-workspace?mode=sponsorship',body?:unknown){return new Request(new URL(path,base),{method:body===undefined?'GET':'POST',headers:{cookie,origin,'content-type':'application/json','user-agent':agent},...(body===undefined?{}:{body:JSON.stringify(body)})});}
 async function fixture(role:string){
  const email='attachment-'+crypto.randomUUID()+'@example.invalid',{user}=await getAuth().api.createUser({body:{email,name:'Fictieve bijlagenbeheerder',password:crypto.randomUUID()+crypto.randomUUID()}});await sql`insert into cms_memberships(user_id,role_id) values (${user.id},${role})`;
@@ -37,7 +38,9 @@ test('private sponsor extras: scoped uploads, template defaults, explicit overri
   return handler(new Request(url,{method,headers:{cookie,origin,'content-type':'application/pdf','x-file-name':encodeURIComponent('Fictieve bijlage.pdf'),'user-agent':agent,...extra},...(bytes?{body:bytes as BodyInit}:{})}),{params:Promise.resolve({path:parts})});
  }
  async function upload(scope:string,bytes:Uint8Array,name:string){const response=await http('mail-attachments?'+scope,staff.cookie,'POST',bytes,{'x-file-name':encodeURIComponent(name)});assert.equal(response.status,200,await response.clone().text());const result=await response.json();assert.ok(result.attachment?.id);return result.attachment as SponsorMailAttachment;}
- async function pause(){await sql`update cms_jobs set run_at='2200-01-01' where status='pending' and kind in ('sponsor-concept-mail','sponsor-agreement-delivery-mail') and payload->>'deliveryId' in (select id from cms_sponsor_concepts where sponsor_id in ${sql(owned)} union all select id from cms_sponsor_agreement_deliveries where sponsor_id in ${sql(owned)})`;}
+ async function pause(){await sql`update cms_jobs set run_at='2200-01-01' where status='pending' and kind in ${sql(mailKinds)} and payload->>'deliveryId' in (select id from cms_sponsor_concepts where sponsor_id in ${sql(owned)} union all select id from cms_sponsor_agreement_deliveries where sponsor_id in ${sql(owned)})`;}
+ async function assertJobKind(deliveryId:string,expected:string){const jobs=await sql`select kind from cms_jobs where payload->>'deliveryId'=${deliveryId} and kind in ${sql(mailKinds)}`;assert.ok(jobs.length);assert.ok(jobs.every(row=>row.kind===expected));}
+ async function assertLegacyRetryUpgraded(deliveryId:string,legacy:string,versioned:string){const id=crypto.randomUUID();await sql`insert into cms_jobs(id,operation_id,kind,payload,run_at) values (${id},${'fictitious-legacy-extra-retry-'+id},${legacy},${sql.json({deliveryId})},'2200-01-01')`;assert.equal((await sql`select kind from cms_jobs where id=${id}`)[0].kind,versioned);}
  for(const id of owned){const value=company(id,staff.id);await command('saveSponsor',[value]);await command('saveSponsorBusinessDetails',[id,{...getSponsorBusinessDetails(value),contactName:'Fictieve directeur',contactFunction:'Eigenaar'},true]);}
  const item={id:crypto.randomUUID(),name:'Fictief bijlagenitem',description:'Eigen fictieve voorraad',kind:'website',priceCents:10000,taxRate:'21',capacity:0,period:'season',active:true};await command('saveSponsorItem',[item]);
  let template={...createDefaultSponsorContractTemplate(),id:crypto.randomUUID(),name:'Fictieve template met standaardbijlage',attachments:[] as SponsorMailAttachment[]};await command('saveSponsorContractTemplate',[template]);
@@ -80,10 +83,10 @@ test('private sponsor extras: scoped uploads, template defaults, explicit overri
   await assert.rejects(command('saveSponsorContractTemplate',[{...template,attachments:[{...defaultFile,bytes:defaultFile.bytes+1}]}]));
   await assert.rejects(command('saveSponsorContractTemplate',[{...template,attachments:[personalFile]}]));
  });
- await t.test('legacy drafts without a template ID inherit the actual active template defaults',async()=>{
-  const builtin=(await read()).state.sponsorship!.contractTemplates!.find(row=>row.id==='template-onzetrots-2026')||createDefaultSponsorContractTemplate();
-  try{await command('saveSponsorContractTemplate',[{...builtin,active:true,attachments:[defaultFile]}]);await command('saveSponsorProposal',[{...proposal,templateId:''}]);assert.deepEqual((await conceptPreview()).defaultAttachments,[defaultFile]);assert.deepEqual((await agreementPreview()).defaultAttachments,[defaultFile]);}
-  finally{await command('saveSponsorProposal',[proposal]);await command('saveSponsorContractTemplate',[builtin]);}
+ await t.test('legacy drafts without a template ID inherit the actual first active template defaults',async()=>{
+  const firstActive=readSponsorContractTemplates((await read()).state).find(row=>row.active)!;assert.ok(firstActive);
+  try{await command('saveSponsorContractTemplate',[{...firstActive,attachments:[defaultFile]}]);await command('saveSponsorProposal',[{...proposal,templateId:''}]);assert.deepEqual((await conceptPreview()).defaultAttachments,[defaultFile]);assert.deepEqual((await agreementPreview()).defaultAttachments,[defaultFile]);}
+  finally{await command('saveSponsorProposal',[proposal]);await command('saveSponsorContractTemplate',[firstActive]);}
  });
  let conceptId='',agreementId='',agreementDeliveryId='';
  const originalFetch=globalThis.fetch,provider:{key:string;body:any}[]=[];let fail=true;
@@ -92,6 +95,7 @@ test('private sponsor extras: scoped uploads, template defaults, explicit overri
   await t.test('concept omission uses defaults, explicit none removes defaults, and per-mail extras do not edit the template',async()=>{
    const defaultIntent=await requestSponsorConcept(request(staff.cookie),proposal.id,await conceptBody());const noneIntent=await requestSponsorConcept(request(staff.cookie),proposal.id,await conceptBody({attachmentIds:[]}));
    const explicit=await conceptBody({attachmentIds:[defaultFile.id,personalFile.id]}),queued=await requestSponsorConcept(request(staff.cookie),proposal.id,explicit);conceptId=queued.id;assert.equal((await requestSponsorConcept(request(staff.cookie),proposal.id,explicit)).id,conceptId);await pause();
+   await assertJobKind(defaultIntent.id,'sponsor-concept-mail-attachments-v1');await assertJobKind(conceptId,'sponsor-concept-mail-attachments-v1');await assertJobKind(noneIntent.id,'sponsor-concept-mail');await assertLegacyRetryUpgraded(conceptId,'sponsor-concept-mail','sponsor-concept-mail-attachments-v1');
    const history=(await conceptPreview()).deliveries;assert.deepEqual(history.find(row=>row.id===defaultIntent.id)!.attachments,[defaultFile]);assert.deepEqual(history.find(row=>row.id===noneIntent.id)!.attachments,[]);assert.deepEqual(history.find(row=>row.id===conceptId)!.attachments,[defaultFile,personalFile]);assert.deepEqual((await read()).state.sponsorship!.contractTemplates!.find(row=>row.id===template.id)!.attachments,[defaultFile]);
    await sql`update cms_sponsor_concepts set status='cancelled' where id in ${sql([defaultIntent.id,noneIntent.id])}`;
   });
@@ -108,6 +112,7 @@ test('private sponsor extras: scoped uploads, template defaults, explicit overri
   await t.test('agreement confirmation freezes the current template defaults alongside its generated PDF',async()=>{
    agreementBytes=pdf('agreement-default-'+crypto.randomUUID());agreementFile=await upload('templateId='+template.id,agreementBytes,'Vaste overeenkomstbijlage.pdf');template={...template,attachments:[agreementFile]};await command('saveSponsorContractTemplate',[template]);
    const preview=await agreementPreview();assert.deepEqual(preview.defaultAttachments,[agreementFile]);const body=await agreementBody(),queued=await requestSponsorAgreementDelivery(request(staff.cookie),body);agreementId=queued.agreementId;agreementDeliveryId=queued.id;assert.equal((await requestSponsorAgreementDelivery(request(staff.cookie),body)).id,queued.id);await pause();
+   await assertJobKind(agreementDeliveryId,'sponsor-agreement-delivery-mail-attachments-v1');await assertLegacyRetryUpgraded(agreementDeliveryId,'sponsor-agreement-delivery-mail','sponsor-agreement-delivery-mail-attachments-v1');
    const history=await readSponsorAgreementComposer(request(staff.cookie,'/api/sponsorship/agreement-composer?agreementId='+agreementId));assert.deepEqual(history.deliveries.find(row=>row.id===queued.id)!.attachments,[agreementFile]);
   });
   await t.test('agreement retry remains byte-identical after template default removal and file removal; explicit empty resend excludes defaults',async()=>{
@@ -115,7 +120,7 @@ test('private sponsor extras: scoped uploads, template defaults, explicit overri
    template={...template,attachments:[]};await command('saveSponsorContractTemplate',[template]);assert.equal((await http('mail-attachments/'+agreementFile.id,staff.cookie,'DELETE')).status,200);
    await requestSponsorAgreementDelivery(request(staff.cookie),{action:'retry',operationId:crypto.randomUUID(),deliveryId:agreementDeliveryId});fail=false;await deliverSponsorAgreementDelivery(agreementDeliveryId);await deliverSponsorAgreementDelivery(agreementDeliveryId);const retried=provider.at(-1)!;
    assert.equal(first.key,retried.key);assert.deepEqual(first.body,retried.body);assert.equal(retried.body.attachments.length,2);assert.equal(Buffer.from(retried.body.attachments[0].content,'base64').subarray(0,5).toString(),'%PDF-');assert.equal(retried.body.attachments[1].filename,agreementFile.name);assert.deepEqual(Buffer.from(retried.body.attachments[1].content,'base64'),agreementBytes);
-   const preview=await readSponsorAgreementComposer(request(staff.cookie,'/api/sponsorship/agreement-composer?agreementId='+agreementId));assert.ok(preview.source);const sent=await requestSponsorAgreementDelivery(request(staff.cookie),{action:'create',operationId:crypto.randomUUID(),target:{agreementId},expectedHash:preview.source.documentHash,recipient:'bijlagen@example.invalid',subject:'Fictief overeenkomstbijlagen zonder extras '+crypto.randomUUID(),message:'Bewuste nieuwe verzending.',attachmentIds:[]});await pause();await deliverSponsorAgreementDelivery(sent.id);assert.equal(provider.at(-1)!.body.attachments.length,1);
+   const preview=await readSponsorAgreementComposer(request(staff.cookie,'/api/sponsorship/agreement-composer?agreementId='+agreementId));assert.ok(preview.source);const sent=await requestSponsorAgreementDelivery(request(staff.cookie),{action:'create',operationId:crypto.randomUUID(),target:{agreementId},expectedHash:preview.source.documentHash,recipient:'bijlagen@example.invalid',subject:'Fictief overeenkomstbijlagen zonder extras '+crypto.randomUUID(),message:'Bewuste nieuwe verzending.',attachmentIds:[]});await pause();await assertJobKind(sent.id,'sponsor-agreement-delivery-mail');await deliverSponsorAgreementDelivery(sent.id);assert.equal(provider.at(-1)!.body.attachments.length,1);
   });
   await t.test('damaged extra object fails before provider access and restores only its own fixture object',async()=>{
    const bytes=pdf('integrity-original'),file=await upload('sponsorId='+sponsorId,bytes,'Integriteitscontrole.pdf'),preview=await readSponsorAgreementComposer(request(staff.cookie,'/api/sponsorship/agreement-composer?agreementId='+agreementId));assert.ok(preview.source);
@@ -127,5 +132,5 @@ test('private sponsor extras: scoped uploads, template defaults, explicit overri
    const portal=await workspaceRead(request(outsider.cookie,'/api/sponsorportal/workspace?mode=portal'),true);for(const value of [defaultFile.name,personalFile.name,defaultFile.id,personalFile.id,'storage_key','file_hash'])assert.ok(!JSON.stringify(portal).includes(value));
    const feed=await GET(new Request(new URL('/api/sponsorship/feed',base)),{params:Promise.resolve({path:['feed']})});assert.equal(feed.status,200);const publicText=await feed.text();for(const value of [defaultFile.name,personalFile.name,defaultFile.id,personalFile.id])assert.ok(!publicText.includes(value));
   });
- }finally{globalThis.fetch=originalFetch;await sql`update cms_jobs set status='done',lease_owner=null,lease_until=null where kind in ('sponsor-concept-mail','sponsor-agreement-delivery-mail') and payload->>'deliveryId' in (select id from cms_sponsor_concepts where sponsor_id in ${sql(owned)} union all select id from cms_sponsor_agreement_deliveries where sponsor_id in ${sql(owned)})`;}
+ }finally{globalThis.fetch=originalFetch;await sql`update cms_jobs set status='done',lease_owner=null,lease_until=null where kind in ${sql(mailKinds)} and payload->>'deliveryId' in (select id from cms_sponsor_concepts where sponsor_id in ${sql(owned)} union all select id from cms_sponsor_agreement_deliveries where sponsor_id in ${sql(owned)})`;}
 });
