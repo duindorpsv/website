@@ -18,6 +18,16 @@ test('status projection refuses tampered payment snapshots',()=>{
 test('a source-wide financial review hides checkout even when the latest individual attempt is open',()=>{
  const projected=safeMollieAttempt({...row,financial_review:true});assert.equal(projected.status,'review');assert.equal(projected.checkoutUrl,null);assert.equal(projected.errorCode,'financial-review-required');assert.equal(projected.providerStatus,'open');
 });
+test('recorded financial reasons survive transient API errors and remain safe status metadata',()=>{
+ const projected=safeMollieAttempt({...row,status:'expired',error_code:'payment-uncertain',review_reason:'reversal'});
+ assert.equal(projected.status,'review');assert.equal(projected.checkoutUrl,null);assert.equal(projected.reviewReason,'reversal');assert.equal(projected.errorCode,'financial-review-required');
+ assert.ok(!JSON.stringify(projected).includes('private-'));
+ const inherited=safeMollieAttempt({...row,financial_review:true,financial_review_reason:'attempt-conflict'});
+ assert.equal(inherited.reviewReason,'attempt-conflict');assert.equal(inherited.checkoutUrl,null);
+ assert.equal(safeMollieAttempt({...row,financial_review:true,financial_review_reason:'untrusted-reason'}).reviewReason,undefined);
+ const oldConflict=safeMollieAttempt({...row,status:'expired',provider_status:'paid',error_code:'payment-uncertain'});
+ assert.equal(oldConflict.status,'review');assert.equal(oldConflict.checkoutUrl,null);assert.equal(oldConflict.reviewReason,'attempt-conflict');
+});
 test('callback URL always points to the application receiver even when base URL has a path',()=>{
  assert.equal(mollieWebhookUrl('https://club.example.invalid/path?query=yes'),'https://club.example.invalid/api/sponsorship/payments/webhook');
 });

@@ -1,7 +1,8 @@
 export type MollieMode='test'|'live';
+export type MollieReviewReason='reversal'|'invoice-mismatch'|'attempt-conflict'|'creation-uncertain';
 /** Classic payment callbacks are attached by the application to each payment. */
 export type MollieWebhookSummary={url:string;registration:'per-payment';configured:true;mode:MollieMode;lastReceivedAt:string;lastVerifiedAt:string;lastStatus:string;lastErrorCode:string};
-export type MollieAttemptStatus={id:string;status:string;providerId:string|null;checkoutUrl:string|null;errorCode:string|null;mode:MollieMode;webhookReceivedAt:string;verifiedAt:string;providerStatus:string};
+export type MollieAttemptStatus={id:string;status:string;providerId:string|null;checkoutUrl:string|null;errorCode:string|null;mode:MollieMode;webhookReceivedAt:string;verifiedAt:string;providerStatus:string;reviewReason?:MollieReviewReason|null};
 export type MollieAuthMode='advanced-token'|'profile-api-key';
 /** These are normalized records, never invented fields on a Mollie response. */
 export type MollieProfile={id:string;name:string;website:string;status:'verified'|'unverified'|'blocked';canReceivePayments:boolean;mode:MollieMode;readinessCheckedAt:string};

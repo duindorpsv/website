@@ -32,14 +32,47 @@ export function mollieCreateBody(snapshot:Omit<MollieAttemptSnapshot,'request'>,
  return body;
 }
 export async function molliePaymentRequest(credential:MollieCredential,path:string,init:RequestInit={},transport:typeof fetch=fetch){
- if(!/^\/v2\/payments(?:\/tr_[a-zA-Z0-9]+)?(?:\?embed=refunds,chargebacks(?:&testmode=true)?)?$/.test(path))throw new CmsError('payment-path','Ongeldige betaalroute.',422);
- const scope=init.method==='POST'?'payments.write':'payments.read';
+ const method=(init.method||'GET').toUpperCase(),collection=path.match(/^\/v2\/payments\/tr_[a-zA-Z0-9]+\/(refunds|chargebacks)\?limit=1(?:&testmode=true)?$/);
+ const payment=/^\/v2\/payments\/tr_[a-zA-Z0-9]+(?:\?embed=refunds,chargebacks(?:&testmode=true)?)?$/.test(path);
+ if(!(method==='POST'&&path==='/v2/payments'||method==='GET'&&(payment||collection)&&init.body==null)||path.includes('testmode=true')&&(!credential.binding.testmodeParameter||credential.binding.mode!=='test'))throw new CmsError('payment-path','Ongeldige betaalroute.',422);
+ const scope=method==='POST'?'payments.write':collection?.[1]==='refunds'?'refunds.read':'payments.read';
  if(credential.binding.authMode==='advanced-token'&&!credential.binding.scopes.includes(scope))throw new CmsError('payment-scope','De verbinding mist de vereiste betaalrechten.',403);
  let response:Response;
- try{response=await transport('https://api.mollie.com'+path,{...init,redirect:'error',signal:AbortSignal.timeout(15000),headers:{Authorization:'Bearer '+credential.token,'Content-Type':'application/json',...init.headers}});}
+ try{response=await transport('https://api.mollie.com'+path,{...init,method,cache:'no-store',redirect:'error',signal:AbortSignal.timeout(15000),headers:{Authorization:'Bearer '+credential.token,'Content-Type':'application/json',Accept:'application/hal+json',...init.headers}});}
  catch{throw new CmsError('payment-uncertain','De provider heeft de aanvraag nog niet bevestigd. Herstel dezelfde betaalpoging.',503);}
  if(!response.ok)throw new CmsError(response.status>=500||response.status===429?'payment-uncertain':'payment-rejected',response.status===403?'Mollie mist de vereiste betaalrechten.':'Mollie heeft de aanvraag niet bevestigd.',response.status>=500||response.status===429?503:422);
  try{return await response.json() as Record<string,any>;}catch{throw new CmsError('payment-uncertain','De providerbevestiging kon niet worden gelezen. Herstel dezelfde betaalpoging.',503);}
+}
+function unavailableEvidence(){return new CmsError('payment-evidence-unavailable','De controle op terugbetalingen en terugboekingen kon niet worden afgerond. Probeer de betaalstatus later opnieuw te controleren.',503);}
+/** Missing optional embeds are resolved by fixed, read-only collection probes, never by assuming an empty list. */
+export async function retrieveMolliePayment(snapshot:MollieAttemptSnapshot,credential:MollieCredential,providerId:string,transport:typeof fetch=fetch,forceCompleteEvidence=false):Promise<Record<string,any>>{
+ if(!/^tr_[a-zA-Z0-9]+$/.test(providerId))throw new CmsError('payment-id','Ongeldige betaalmelding.',422);
+ const test=credential.binding.testmodeParameter&&snapshot.mode==='test'?'&testmode=true':'';
+ const payment=await molliePaymentRequest(credential,`/v2/payments/${providerId}?embed=refunds,chargebacks${test}`,{method:'GET'},transport);
+ if(!payment||typeof payment!=='object'||Array.isArray(payment))throw unavailableEvidence();
+ // Check the original immutable identity before requesting any related resource.
+ verifyMolliePayment(snapshot,credential,payment,providerId);
+ if(payment.status!=='paid')return payment;
+ const kinds=(['refunds','chargebacks'] as const).filter(kind=>forceCompleteEvidence||!Array.isArray(payment._embedded?.[kind]));
+ if(!kinds.length)return payment;
+ if(credential.binding.authMode==='advanced-token'&&kinds.some(kind=>!credential.binding.scopes.includes(kind==='refunds'?'refunds.read':'payments.read')))throw new CmsError('payment-scope','De verbinding mist de vereiste betaalrechten.',403);
+ const collections=await Promise.all(kinds.map(async kind=>{
+  let page:Record<string,any>;
+  try{page=await molliePaymentRequest(credential,`/v2/payments/${providerId}/${kind}?limit=1${test}`,{method:'GET'},transport);}
+  catch{throw unavailableEvidence();}
+  const items=page?._embedded?.[kind],links=page?._links;
+  // count describes this page, not an inferred global total. A zero result is
+  // complete only with an explicit empty collection and no following page.
+  if(!page||typeof page!=='object'||Array.isArray(page)||!Number.isSafeInteger(page.count)||page.count<0||!Array.isArray(items)||items.length>1||page.count!==items.length||!links||typeof links!=='object'||Array.isArray(links)||items.some(item=>!item||typeof item!=='object'||Array.isArray(item)||item.paymentId!==undefined&&item.paymentId!==providerId)||page.count===0&&links.next!=null)throw unavailableEvidence();
+  return {kind,items};
+ }));
+ const embedded=payment._embedded&&typeof payment._embedded==='object'&&!Array.isArray(payment._embedded)?{...payment._embedded}:{};
+ for(const {kind,items} of collections){
+  // A contradictory later empty probe cannot erase reversal evidence already
+  // observed on the payment itself.
+  if(!Array.isArray(embedded[kind])||!embedded[kind].length)embedded[kind]=items;
+ }
+ return {...payment,_embedded:embedded};
 }
 /** Only called after the immutable attempt has committed. Retries use its exact body/key. */
 export async function performMollieCreate(snapshot:MollieAttemptSnapshot,credential:MollieCredential,transport:typeof fetch=fetch){

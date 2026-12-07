@@ -58,7 +58,7 @@ test('invoice mail freezes the Mollie request and PDF, retries safely and permit
   for(const key of secrets){if(previous[key]===undefined)delete process.env[key];else process.env[key]=previous[key];}
  });
  process.env.MOLLIE_LIVE_TOKEN='live_synthetic_invoice_mail_never_sent';
- process.env.MOLLIE_LIVE_BINDING=JSON.stringify({clubId:'duindorpsv',organizationId:'org_invoicefixture',mode:'live',authMode:'advanced-token',credentialKind:'oauth',currentProfileId:'',scopes:['organizations.read','profiles.read','balances.read','payments.read','payments.write'],testmodeParameter:true});
+ process.env.MOLLIE_LIVE_BINDING=JSON.stringify({clubId:'duindorpsv',organizationId:'org_invoicefixture',mode:'live',authMode:'advanced-token',credentialKind:'oauth',currentProfileId:'',scopes:['organizations.read','profiles.read','balances.read','payments.read','payments.write','refunds.read'],testmodeParameter:true});
  const settings=newMollieSettings();settings.mode='live';settings.environments.live.paymentsEnabled=true;
  async function saveConfiguration(){await sql`insert into cms_records(id,module,title,draft) values ('site-mollie','mollieSettings','Fictieve factuurmailbetalingen',${sql.json(settings as any)}) on conflict(id) do update set draft=excluded.draft`;}
  await saveConfiguration();
@@ -87,7 +87,7 @@ test('invoice mail freezes the Mollie request and PDF, retries safely and permit
   const target=new URL(String(url));
   if(target.origin==='https://api.mollie.com'){
    if(init?.method==='POST')return transport(url,init);
-   assert.equal(init?.method,undefined);assert.match(target.pathname,/^\/v2\/payments\/tr_[a-zA-Z0-9]+$/);providerGets++;
+   assert.equal(init?.method,'GET');assert.match(target.pathname,/^\/v2\/payments\/tr_[a-zA-Z0-9]+$/);providerGets++;
    const id=target.pathname.split('/').at(-1)!,row=provider.get(id);assert.ok(row,'Only a known synthetic payment may be fetched');
    return Response.json({id,profileId:'pfl_invoicefixture',mode:'live',amount:row.body.amount,metadata:row.body.metadata,status:row.status,_embedded:{refunds:[],chargebacks:[]}});
   }
