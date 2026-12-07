@@ -6,7 +6,7 @@ import {readStoredMollieCredential} from './mollie-credentials';
 
 export type MollieCredentialBinding={id:string;clubId:'duindorpsv';organizationId:string;mode:MollieMode;authMode:MollieAuthMode;credentialKind:'advanced-access-token'|'oauth'|'profile-api-key';currentProfileId:string;scopes:string[];testmodeParameter:boolean};
 export type MollieCredential={token:string;binding:MollieCredentialBinding;source?:'stored-api-key'|'environment';keyPreview?:string};
-const bindingSchema=z.object({clubId:z.literal('duindorpsv'),organizationId:z.string().regex(/^org_[A-Za-z0-9]+$/),mode:z.enum(['test','live']),authMode:z.enum(['advanced-token','profile-api-key']),credentialKind:z.enum(['advanced-access-token','oauth','profile-api-key']),currentProfileId:z.string().regex(/^pfl_[A-Za-z0-9]+$/).or(z.literal('')),scopes:z.array(z.enum(['organizations.read','profiles.read','balances.read','payments.read','payments.write'])).max(5),testmodeParameter:z.boolean()}).strict();
+const bindingSchema=z.object({clubId:z.literal('duindorpsv'),organizationId:z.string().regex(/^org_[A-Za-z0-9]+$/),mode:z.enum(['test','live']),authMode:z.enum(['advanced-token','profile-api-key']),credentialKind:z.enum(['advanced-access-token','oauth','profile-api-key']),currentProfileId:z.string().regex(/^pfl_[A-Za-z0-9]+$/).or(z.literal('')),scopes:z.array(z.enum(['organizations.read','profiles.read','balances.read','payments.read','payments.write','refunds.read'])).max(6),testmodeParameter:z.boolean()}).strict();
 /** The browser cannot choose a process variable or supply token/binding claims. */
 export function resolveMollieCredential(mode:MollieMode,expectedBindingId?:string):MollieCredential{
  if(mode!=='test'&&mode!=='live')throw new CmsError('mollie-mode','Kies test of live.',422);

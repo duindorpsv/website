@@ -21,11 +21,11 @@ import {readMollieWebhookSummary,readMollieInvoiceStatuses} from '../../lib/serv
 assertLocalSupabaseTests();
 const sql=postgres(process.env.MIGRATION_DATABASE_URL||process.env.DATABASE_URL!,databaseOptions(1));after(async()=>{await sql.end();await closeDb();});
 const hash=(value:string)=>createHash('sha256').update(value).digest('hex');
-test('Mollie durable attempts: immutable snapshots, verified webhook settlement and duplicate delivery',{timeout:30000},async t=>{
+test('Mollie durable attempts: immutable snapshots, verified webhook settlement and duplicate delivery',{timeout:60000},async t=>{
  const secretNames=['MOLLIE_TEST_TOKEN','MOLLIE_TEST_BINDING','MOLLIE_LIVE_TOKEN','MOLLIE_LIVE_BINDING'] as const,previousSecrets=Object.fromEntries(secretNames.map(name=>[name,process.env[name]])),originalFetch=globalThis.fetch;
  const sourceIds:string[]=[];
  t.after(async()=>{if(sourceIds.length)await sql`update cms_jobs set status='cancelled',lease_until=null,lease_owner=null where kind='mollie-payment-verify' and status in ('pending','processing') and payload->>'providerId' in (select provider_id from cms_mollie_payment_attempts where source_id in ${sql(sourceIds)})`;});
- for(const mode of ['test','live'] as const){process.env[`MOLLIE_${mode.toUpperCase()}_TOKEN`]=`${mode}_synthetic_fixture_never_sent`;process.env[`MOLLIE_${mode.toUpperCase()}_BINDING`]=JSON.stringify({clubId:'duindorpsv',organizationId:'org_fixture',mode,authMode:'advanced-token',credentialKind:'oauth',currentProfileId:'',scopes:['payments.read','payments.write'],testmodeParameter:true});}
+ for(const mode of ['test','live'] as const){process.env[`MOLLIE_${mode.toUpperCase()}_TOKEN`]=`${mode}_synthetic_fixture_never_sent`;process.env[`MOLLIE_${mode.toUpperCase()}_BINDING`]=JSON.stringify({clubId:'duindorpsv',organizationId:'org_fixture',mode,authMode:'advanced-token',credentialKind:'oauth',currentProfileId:'',scopes:['payments.read','payments.write','refunds.read'],testmodeParameter:true});}
  t.after(()=>{globalThis.fetch=originalFetch;for(const name of secretNames){if(previousSecrets[name]===undefined)delete process.env[name];else process.env[name]=previousSecrets[name];}});
  const savedConfiguration=await sql`select * from cms_records where id='site-mollie'`,workspaceSettings=createMollieSettings();workspaceSettings.mode='live';
  await sql`insert into cms_records(id,module,title,draft) values ('site-mollie','mollieSettings','Fictieve betaalinrichting',${sql.json(workspaceSettings as any)}) on conflict(id) do update set draft=excluded.draft`;
@@ -50,11 +50,12 @@ test('Mollie durable attempts: immutable snapshots, verified webhook settlement 
   await assert.rejects(sql`update cms_mollie_payment_attempts set provider_id='tr_other' where id=${a.id}`);
   await assert.rejects(sql`delete from cms_mollie_payment_attempts where id=${a.id}`);
   await assert.rejects(sql`update cms_mollie_payment_attempts set provider_status='invented-payment-status' where id=${a.id}`);
+  await assert.rejects(sql`update cms_mollie_payment_attempts set review_reason='invented-review-reason' where id=${a.id}`);
   await assert.rejects(sql`insert into cms_mollie_payment_attempts(id,operation_id,actor_id,source_kind,source_id,snapshot_bytes,snapshot_hash) values (${randomUUID()},${randomUUID()}::uuid,${actor.id},'donors',${a.sourceId},${JSON.stringify(a.snapshot)},${hash(JSON.stringify(a.snapshot))})`);
  });
  const provider=(record:typeof a,change:Record<string,unknown>={})=>({id:record.providerId,profileId:record.snapshot.profileId,mode:record.snapshot.mode,amount:{currency:'EUR',value:'10.01'},metadata:record.snapshot.request.metadata,status:'paid',_embedded:{refunds:[],chargebacks:[]},...change});
  let current=provider(a),fetches=0;
- globalThis.fetch=async(url,init)=>{fetches++;assert.match(String(url),/^https:\/\/api.mollie.com\/v2\/payments\/tr_/);assert.match(String(url),/embed=refunds,chargebacks$/);assert.equal(init?.method,undefined);return Response.json(current);};
+ globalThis.fetch=async(url,init)=>{fetches++;assert.match(String(url),/^https:\/\/api.mollie.com\/v2\/payments\/tr_/);assert.match(String(url),/embed=refunds,chargebacks$/);assert.equal(init?.method,'GET');return Response.json(current);};
  await t.test('unknown payload ID has no provider call; duplicate verified fetch settles and audits once',async()=>{
   const sponsorBefore=await readMollieWebhookSummary(sql,'live','sponsors'),testBefore=await readMollieWebhookSummary(sql,'test','donors');
   await processMollieWebhook('tr_unknown');assert.equal(fetches,0);
@@ -111,7 +112,7 @@ test('Mollie durable attempts: immutable snapshots, verified webhook settlement 
   const readerState=await readerWorkspace.json(),adminState=await adminWorkspace.json(),readPayment=readerState.state.sponsorship.donors.invoices.find((invoice:any)=>invoice.id===a.sourceId).payment,managedPayment=adminState.state.sponsorship.donors.invoices.find((invoice:any)=>invoice.id===a.sourceId).payment;
   assert.equal(readPayment.status,'paid');assert.ok(readPayment.verifiedAt);assert.equal(readPayment.checkoutUrl,null);assert.equal(readPayment.providerId,null);assert.equal(managedPayment.checkoutUrl,checkoutUrl);assert.equal(managedPayment.providerId,a.providerId);
   assert.equal((await paymentStatus(statusRequest(readerCookie))).status,403,'Visible read-only status does not grant the private payment endpoint');
-  let calls=0;globalThis.fetch=async(url,init)=>{if(!String(url).startsWith('https://api.mollie.com/'))return originalFetch(url,init);calls++;assert.match(String(url),/\/v2\/payments\//);assert.equal(init?.method,undefined);return Response.json(provider(a));};
+  let calls=0;globalThis.fetch=async(url,init)=>{if(!String(url).startsWith('https://api.mollie.com/'))return originalFetch(url,init);calls++;assert.match(String(url),/\/v2\/payments\//);assert.equal(init?.method,'GET');return Response.json(provider(a));};
   const verifyBody={action:'verify',sourceKind:'donors',sourceId:a.sourceId},verifyRequest=(origin:string)=>new Request(new URL('/api/sponsorship/payments',process.env.APP_BASE_URL!),{method:'POST',headers:{cookie,origin,'content-type':'application/json'},body:JSON.stringify(verifyBody)});
   assert.equal((await paymentAction(verifyRequest('https://example.invalid'))).status,403);assert.equal(calls,0);
   const verified=await paymentAction(verifyRequest(new URL(process.env.APP_BASE_URL!).origin));assert.equal(verified.status,200);assert.equal((await verified.json()).attempt.status,'paid');assert.equal(calls,1);
@@ -178,6 +179,71 @@ test('Mollie durable attempts: immutable snapshots, verified webhook settlement 
   assert.equal((await sql`select status from cms_mollie_payment_attempts where id=${c.id}`)[0].status,'paid');
   globalThis.fetch=async()=>Response.json(provider(c,{status:'open'}));await processMollieWebhook(c.providerId);
   assert.equal((await sql`select status from cms_mollie_payment_attempts where id=${c.id}`)[0].status,'paid');
+  globalThis.fetch=async()=>Response.json(current);
+ });
+ const closedSibling=async(record:typeof a,status:'failed'|'canceled'|'expired',mode:'live'|'test'=record.snapshot.mode)=>{
+  const id=randomUUID(),credential=resolveMollieCredential(mode),base={...record.snapshot,id,mode,credentialBindingId:credential.binding.id,idempotencyKey:'duindorp-'+id},snapshot={...base,request:mollieCreateBody(base,credential,process.env.APP_BASE_URL!)},bytes=JSON.stringify(snapshot),providerId='tr_'+id.replaceAll('-','');
+  await sql`insert into cms_mollie_payment_attempts(id,operation_id,actor_id,source_kind,source_id,snapshot_bytes,snapshot_hash,status,provider_id) values (${id},${randomUUID()}::uuid,${actor.id},'donors',${record.sourceId},${bytes},${hash(bytes)},${status},${providerId})`;
+  return {id,sourceId:record.sourceId,snapshot,providerId};
+ };
+ type CollectionKind='refunds'|'chargebacks';
+ const zeroCollection=(kind:CollectionKind)=>({resource:'list',count:0,_embedded:{[kind]:[]},_links:{next:null}});
+ function observe(records:typeof a[],options:{payment?:(record:typeof a)=>Record<string,unknown>;collection?:(kind:CollectionKind,record:typeof a)=>Response}={}){
+  const known=new Map(records.map(record=>[record.providerId,record])),requests:{providerId:string;kind:'payment'|CollectionKind;mode:string}[]=[];
+  globalThis.fetch=async(url,init)=>{
+   const target=new URL(String(url));assert.equal(target.origin,'https://api.mollie.com');const match=/^\/v2\/payments\/(tr_[a-zA-Z0-9]+)(?:\/(refunds|chargebacks))?$/.exec(target.pathname);assert.ok(match,'Only documented payment and reversal routes are requested');const record=known.get(match[1]);assert.ok(record,'Only immutable local attempt IDs can reach Mollie');assert.equal(init?.method,'GET');assert.equal(new Headers(init?.headers).get('authorization'),'Bearer '+process.env['MOLLIE_'+record.snapshot.mode.toUpperCase()+'_TOKEN']);assert.equal(target.searchParams.get('testmode')==='true',record.snapshot.mode==='test');
+   const kind=match[2] as CollectionKind|undefined;requests.push({providerId:record.providerId,kind:kind||'payment',mode:record.snapshot.mode});
+   if(kind){assert.equal(target.searchParams.get('limit'),'1');return options.collection?.(kind,record)||Response.json(zeroCollection(kind));}
+   return Response.json(provider(record,options.payment?.(record)||{_embedded:undefined}));
+  };return requests;
+ }
+ const settlementCount=async(id:string)=>(await sql`select id from cms_audit where action='mollie-payment-verified' and metadata->>'attemptId'=${id}`).length;
+ await t.test('a normal paid response without embeds uses both empty provider collections and settles exactly once',async()=>{
+  const record=await fixture(),requests=observe([record]);await processMollieWebhook(record.providerId);await processMollieWebhook(record.providerId);
+  const [attempt]=await sql`select status,provider_status,review_reason,error_code,settled_at from cms_mollie_payment_attempts where id=${record.id}`,[invoice]=await sql`select data from cms_sponsor_records where id=${record.sourceId}`;
+  assert.equal(attempt.status,'paid');assert.equal(attempt.provider_status,'paid');assert.equal(attempt.review_reason,null);assert.equal(attempt.error_code,null);assert.ok(attempt.settled_at);assert.equal(invoice.data.status,'paid');assert.equal(invoice.data.paymentMethod,'mollie');assert.equal(await settlementCount(record.id),1);
+  assert.deepEqual(requests.map(row=>row.kind).sort(),['chargebacks','chargebacks','payment','payment','refunds','refunds']);
+ });
+ await t.test('legacy review can recover only after forced fresh reversal collections and fresh closed sibling observations',async()=>{
+  const record=await fixture();await sql`update cms_mollie_payment_attempts set status='review',provider_status='paid',error_code='financial-review-required',review_reason=null where id=${record.id}`;
+  const siblings=await Promise.all((['expired','failed','canceled'] as const).map(status=>closedSibling(record,status))),statuses=new Map(siblings.map((row,index)=>[row.providerId,['expired','failed','canceled'][index]])),requests=observe([record,...siblings],{payment:row=>row.id===record.id?{_embedded:{refunds:[],chargebacks:[]}}:{status:statuses.get(row.providerId),_embedded:{refunds:[],chargebacks:[]}}});
+  await processMollieWebhook(record.providerId);const [attempt]=await sql`select status,review_reason,error_code,settled_at from cms_mollie_payment_attempts where id=${record.id}`;assert.equal(attempt.status,'paid');assert.equal(attempt.review_reason,null);assert.equal(attempt.error_code,null);assert.ok(attempt.settled_at);assert.equal(await settlementCount(record.id),1);
+  for(const kind of ['refunds','chargebacks'])assert.ok(requests.some(row=>row.providerId===record.providerId&&row.kind===kind),'Legacy repair ignores old complete embed arrays and obtains fresh '+kind+' proof');for(const sibling of siblings)assert.ok(requests.some(row=>row.providerId===sibling.providerId&&row.kind==='payment'),'Every closed sibling is freshly checked');
+  await processMollieWebhook(record.providerId);assert.equal(await settlementCount(record.id),1);
+ });
+ await t.test('a legacy review with an expired sibling that is now paid stays blocked with immutable attempt-conflict evidence',async()=>{
+  const record=await fixture();await sql`update cms_mollie_payment_attempts set status='review',provider_status='paid',error_code='financial-review-required' where id=${record.id}`;const sibling=await closedSibling(record,'expired');observe([record,sibling]);
+  await processMollieWebhook(record.providerId);const [attempt]=await sql`select status,review_reason,error_code,settled_at from cms_mollie_payment_attempts where id=${record.id}`;assert.equal(attempt.status,'review');assert.equal(attempt.review_reason,'attempt-conflict');assert.equal(attempt.error_code,'financial-review-required');assert.equal(attempt.settled_at,null);assert.equal((await sql`select data->>'status' as status from cms_sponsor_records where id=${record.sourceId}`)[0].status,'open');assert.equal(await settlementCount(record.id),0);assert.equal(await settlementCount(sibling.id),0);
+  await assert.rejects(sql`update cms_mollie_payment_attempts set review_reason=null where id=${record.id}`);await assert.rejects(sql`update cms_mollie_payment_attempts set review_reason='reversal' where id=${record.id}`);
+ });
+ await t.test('refund and chargeback evidence remain review reasons after later zero responses and cannot be overwritten',async()=>{
+  for(const kind of ['refunds','chargebacks'] as const){
+   const record=await fixture();observe([record],{collection:collection=>Response.json(collection===kind?{resource:'list',count:1,_embedded:{[collection]:[{id:kind==='refunds'?'re_fixture':'chb_fixture'}]},_links:{next:null}}:zeroCollection(collection))});await processMollieWebhook(record.providerId);
+   let [attempt]=await sql`select status,review_reason,error_code,settled_at from cms_mollie_payment_attempts where id=${record.id}`;assert.equal(attempt.status,'review');assert.equal(attempt.review_reason,'reversal');assert.equal(attempt.settled_at,null);
+   observe([record]);await processMollieWebhook(record.providerId);[attempt]=await sql`select status,review_reason,error_code,settled_at from cms_mollie_payment_attempts where id=${record.id}`;assert.equal(attempt.status,'review');assert.equal(attempt.review_reason,'reversal');assert.equal(attempt.error_code,'financial-review-required');assert.equal(attempt.settled_at,null);assert.equal(await settlementCount(record.id),0);assert.equal((await sql`select data->>'status' as status from cms_sponsor_records where id=${record.sourceId}`)[0].status,'open');
+   await assert.rejects(sql`update cms_mollie_payment_attempts set review_reason=null where id=${record.id}`);await assert.rejects(sql`update cms_mollie_payment_attempts set review_reason='invoice-mismatch' where id=${record.id}`);
+  }
+ });
+ await t.test('a confirmed invoice mismatch never silently clears when invoice amount later becomes valid again',async()=>{
+  const record=await fixture();await sql`update cms_sponsor_records set data=jsonb_set(data,'{totalCents}','1002'::jsonb) where id=${record.sourceId}`;observe([record]);await processMollieWebhook(record.providerId);
+  let [attempt]=await sql`select status,review_reason,error_code,settled_at from cms_mollie_payment_attempts where id=${record.id}`;assert.equal(attempt.status,'review');assert.equal(attempt.review_reason,'invoice-mismatch');assert.equal(attempt.settled_at,null);
+  await sql`update cms_sponsor_records set data=jsonb_set(data,'{totalCents}','1001'::jsonb) where id=${record.sourceId}`;await processMollieWebhook(record.providerId);[attempt]=await sql`select status,review_reason,error_code,settled_at from cms_mollie_payment_attempts where id=${record.id}`;assert.equal(attempt.status,'review');assert.equal(attempt.review_reason,'invoice-mismatch');assert.equal(attempt.error_code,'financial-review-required');assert.equal(attempt.settled_at,null);assert.equal(await settlementCount(record.id),0);
+ });
+ await t.test('an explicit uncertain-creation review is not eligible for automatic legacy repair',async()=>{
+  const record=await fixture();await sql`update cms_mollie_payment_attempts set status='review',provider_status='paid',review_reason='creation-uncertain',error_code='financial-review-required' where id=${record.id}`;observe([record]);await processMollieWebhook(record.providerId);
+  const [attempt]=await sql`select status,review_reason,error_code,settled_at from cms_mollie_payment_attempts where id=${record.id}`;assert.equal(attempt.status,'review');assert.equal(attempt.review_reason,'creation-uncertain');assert.equal(attempt.error_code,'financial-review-required');assert.equal(attempt.settled_at,null);assert.equal(await settlementCount(record.id),0);await assert.rejects(sql`update cms_mollie_payment_attempts set review_reason=null where id=${record.id}`);
+ });
+ await t.test('malformed or rate-limited collections never settle and an honest successful retry settles once',async()=>{
+  for(const malformed of [{_embedded:{refunds:[]}},{count:'0',_embedded:{refunds:[]}},{count:0,_embedded:{}},{count:-1,_embedded:{refunds:[]}},{count:0,_embedded:{refunds:[{id:'re_contradiction'}]}}]){
+   const record=await fixture();observe([record],{collection:kind=>Response.json(kind==='refunds'?malformed:zeroCollection(kind))});await assert.rejects(processMollieWebhook(record.providerId));const [attempt]=await sql`select settled_at,review_reason from cms_mollie_payment_attempts where id=${record.id}`;assert.equal(attempt.settled_at,null);assert.equal(attempt.review_reason,null);assert.equal(await settlementCount(record.id),0);
+  }
+  const limited=await fixture();observe([limited],{collection:kind=>kind==='refunds'?new Response('{}',{status:429}):Response.json(zeroCollection(kind))});await assert.rejects(processMollieWebhook(limited.providerId),(error:any)=>error.status>=429);assert.equal((await sql`select settled_at from cms_mollie_payment_attempts where id=${limited.id}`)[0].settled_at,null);assert.equal(await settlementCount(limited.id),0);
+  observe([limited]);await processMollieWebhook(limited.providerId);assert.ok((await sql`select settled_at from cms_mollie_payment_attempts where id=${limited.id}`)[0].settled_at);assert.equal(await settlementCount(limited.id),1);
+ });
+ await t.test('legacy repair remains mode-scoped, test collection reads never settle real invoices and unknown IDs never reach provider',async()=>{
+  const record=await fixture(true,'test');await sql`update cms_mollie_payment_attempts set status='review',provider_status='paid',error_code='financial-review-required' where id=${record.id}`;const liveSibling=await closedSibling(record,'expired','live'),requests=observe([record,liveSibling]);await processMollieWebhook(record.providerId);
+  const [attempt]=await sql`select status,review_reason,settled_at from cms_mollie_payment_attempts where id=${record.id}`;assert.equal(attempt.status,'paid');assert.equal(attempt.review_reason,null);assert.equal(attempt.settled_at,null);assert.equal(await settlementCount(record.id),0);assert.equal((await sql`select data->>'status' as status from cms_sponsor_records where id=${record.sourceId}`)[0].status,'open');assert.ok(requests.every(row=>row.providerId===record.providerId&&row.mode==='test'));
+  const before=requests.length;await processMollieWebhook('tr_unknowngenerated'+randomUUID().replaceAll('-',''));for(const id of ['https://example.invalid/tr_other','tr_a/chargebacks','tr_x?testmode=true','../tr_any'])await assert.rejects(processMollieWebhook(id),(error:any)=>error.code==='payment-id');assert.equal(requests.length,before);
   globalThis.fetch=async()=>Response.json(current);
  });
  await t.test('wrong amount, credential rotation and refund evidence never settle another invoice',async()=>{

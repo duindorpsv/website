@@ -7,7 +7,7 @@ export const molliePaymentAttempts=pgTable('cms_mollie_payment_attempts',{
  sourceKind:text('source_kind').notNull(),sourceId:text('source_id').notNull().references(()=>sponsorRecords.id),
  snapshotBytes:text('snapshot_bytes').notNull(),snapshotHash:text('snapshot_hash').notNull(),status:text('status').notNull().default('prepared'),
  providerId:text('provider_id').unique(),checkoutUrl:text('checkout_url'),errorCode:text('error_code'),
- verifiedAt:timestamp('verified_at',{withTimezone:true}),providerStatus:text('provider_status'),
+ verifiedAt:timestamp('verified_at',{withTimezone:true}),providerStatus:text('provider_status'),reviewReason:text('review_reason'),
  settledAt:timestamp('settled_at',{withTimezone:true}),createdAt:timestamp('created_at',{withTimezone:true}).notNull().defaultNow(),updatedAt:timestamp('updated_at',{withTimezone:true}).notNull().defaultNow(),
 },t=>[
  uniqueIndex('mollie_active_source_idx').on(t.sourceKind,t.sourceId,sql`(${t.snapshotBytes}::jsonb->>'mode')`).where(sql`${t.status} not in ('failed','canceled','expired')`),
@@ -15,6 +15,7 @@ export const molliePaymentAttempts=pgTable('cms_mollie_payment_attempts',{
  check('cms_mollie_payment_attempts_snapshot_hash_check',sql`${t.snapshotHash} ~ '^[a-f0-9]{64}$'`),
  check('cms_mollie_payment_attempts_status_check',sql`${t.status} in ('prepared','uncertain','open','pending','authorized','paid','failed','canceled','expired','review')`),
  check('cms_mollie_payment_attempts_provider_status_check',sql`${t.providerStatus} is null or ${t.providerStatus} in ('open','pending','authorized','paid','failed','canceled','expired')`),
+ check('cms_mollie_payment_attempts_review_reason_check',sql`${t.reviewReason} is null or ${t.reviewReason} in ('reversal','invoice-mismatch','attempt-conflict','creation-uncertain')`),
 ]).enableRLS();
 // Dedicated random capabilities survive deployments and provider-key rotations.
 // They never appear in workspace DTOs, provider metadata, jobs or audit records.

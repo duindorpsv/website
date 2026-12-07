@@ -8,7 +8,7 @@ import {readMollieCredential} from './mollie-provider';
 import {resolveMollieServerRoute,readMollieConfiguration} from './mollie-settings';
 import {safeMollieAttempt,hasMollieSourceReview} from './mollie-webhook-status';
 import type {Principal} from './permissions';
-import {mollieCreateBody,performMollieCreate,molliePaymentRequest,verifyMolliePayment,sourceStream,type MollieAttemptSnapshot,type MollieFinancialSource} from './mollie-payment-core';
+import {mollieCreateBody,performMollieCreate,retrieveMolliePayment,verifyMolliePayment,sourceStream,type MollieAttemptSnapshot,type MollieFinancialSource} from './mollie-payment-core';
 const digest=(value:string)=>createHash('sha256').update(value).digest('hex');
 const inputSchema=z.object({operationId:z.string().uuid(),sourceKind:z.enum(['donors','sponsors']),sourceId:z.string().min(1).max(160),previousAttemptId:z.string().min(1).max(160).optional(),expectedMode:z.enum(['test','live']).optional()}).strict();
 function right(p:Parameters<typeof requireWrite>[0],kind:MollieFinancialSource['kind']){if(kind==='donors')requireDonorRight(p,'invoice');else requireWrite(p,'sponsors','manage');}
@@ -84,7 +84,7 @@ export async function createAuthorizedInvoicePayment(value:unknown,authorize:(tx
  }catch(error){
   const code=error instanceof CmsError?error.code:'payment-uncertain';
   // Even validation errors remain recoverable under the same key; a time-out is never definitive failure.
-  await sql`update cms_mollie_payment_attempts set status=${code==='payment-reconciliation'?'review':'uncertain'},error_code=${code},updated_at=now() where id=${row.id} and provider_id is null`;
+  await sql`update cms_mollie_payment_attempts set status=${code==='payment-reconciliation'?'review':'uncertain'},review_reason=coalesce(review_reason,${code==='payment-reconciliation'?'creation-uncertain':null}),error_code=${code},updated_at=now() where id=${row.id} and provider_id is null`;
   throw error;
  }
 }
@@ -95,7 +95,7 @@ export async function readInvoicePayment(request:Request){
  return sqlClient().begin(async tx=>{
   const p=await freshActor(tx,actor);right(p,input.sourceKind);await source(tx,input.sourceKind,input.sourceId,false,true);
   const config=await readMollieConfiguration(tx),mode=config.settings.mode;
-  const [attempt]=await tx`select a.*,exists(select 1 from cms_mollie_payment_attempts r where r.source_kind=a.source_kind and r.source_id=a.source_id and r.snapshot_bytes::jsonb->>'mode'=${mode} and (r.status='review' or r.error_code='financial-review-required')) as financial_review,j.payload->>'webhookReceivedAt' as webhook_received_at from cms_mollie_payment_attempts a left join cms_jobs j on j.operation_id='mollie-payment-verify-'||a.id and j.kind='mollie-payment-verify' where a.source_kind=${input.sourceKind} and a.source_id=${input.sourceId} and a.snapshot_bytes::jsonb->>'mode'=${mode} order by a.created_at desc,a.id desc limit 1`;
+  const [attempt]=await tx`select a.*,bool_or(a.status='review' or a.error_code='financial-review-required' or a.review_reason is not null) over() as financial_review,max(a.review_reason) over() as financial_review_reason,j.payload->>'webhookReceivedAt' as webhook_received_at from cms_mollie_payment_attempts a left join cms_jobs j on j.operation_id='mollie-payment-verify-'||a.id and j.kind='mollie-payment-verify' where a.source_kind=${input.sourceKind} and a.source_id=${input.sourceId} and a.snapshot_bytes::jsonb->>'mode'=${mode} order by a.created_at desc,a.id desc limit 1`;
   let enabled=false,reason='';
   try{const resolved=await resolveMollieServerRoute(sourceStream(input.sourceKind),mode,tx);enabled=resolved.settings.environments[mode].paymentsEnabled;reason=enabled?'':'Activeer online betalen bij de Mollie-instellingen.';}
   catch(error){if(!(error instanceof CmsError))throw error;reason=error.message;}
@@ -116,6 +116,21 @@ export async function refreshInvoicePayment(request:Request,value:unknown){
  const url=new URL(request.url);url.search=new URLSearchParams({sourceKind:input.sourceKind,sourceId:input.sourceId}).toString();
  return readInvoicePayment(new Request(url,{headers:request.headers}));
 }
+const closedPaymentStatuses=new Set(['failed','canceled','expired']);
+/** Old releases could flag a paid attempt merely because Mollie omitted empty
+ * embeds. Only a fresh, complete provider check may release that legacy flag.
+ * The bounded sibling scan also rules out an expired checkout that paid late.
+ * This runs under the existing workspace lock, never beside another settlement. */
+async function legacyReviewHasNoCompetingPayment(tx:any,current:any,frozen:MollieAttemptSnapshot){
+ const siblings=await tx`select * from cms_mollie_payment_attempts where source_kind=${frozen.source.kind} and source_id=${frozen.source.id} and snapshot_bytes::jsonb->>'mode'=${frozen.mode} and id<>${current.id} order by id limit 9 for update`;
+ if(siblings.length>8)throw new CmsError('payment-reconciliation-limit','Deze factuur heeft te veel eerdere betaalpogingen voor automatische hercontrole. Laat de betalingen afzonderlijk controleren.',409);
+ if(siblings.some((row:any)=>!closedPaymentStatuses.has(row.status)||row.settled_at||row.review_reason||row.error_code==='financial-review-required'||row.provider_status==='paid'||!row.provider_id))return false;
+ const checks=await Promise.all(siblings.map(async(row:any)=>{
+  const previous=snapshot(row),credential=await readMollieCredential(previous.mode,previous.credentialBindingId,tx),payment=await retrieveMolliePayment(previous,credential,row.provider_id),verified=verifyMolliePayment(previous,credential,payment,row.provider_id);
+  return closedPaymentStatuses.has(verified.status)&&!verified.review;
+ }));
+ return checks.every(Boolean);
+}
 export async function processMollieWebhook(providerId:string){
  if(!/^tr_[a-zA-Z0-9]+$/.test(providerId))throw new CmsError('payment-id','Ongeldige betaalmelding.',422);
  const sql=sqlClient(),[initial]=await sql`select id from cms_mollie_payment_attempts where provider_id=${providerId}`;
@@ -129,26 +144,32 @@ export async function processMollieWebhook(providerId:string){
    const [current]=await tx`select *,updated_at::text as verification_version from cms_mollie_payment_attempts where id=${initial.id} for update`;
    verificationVersion=current.verification_version;
    const frozen=snapshot(current),credential=await readMollieCredential(frozen.mode,frozen.credentialBindingId,tx);
-   const test=credential.binding.testmodeParameter&&frozen.mode==='test'?'&testmode=true':'';
-   const payment=await molliePaymentRequest(credential,`/v2/payments/${providerId}?embed=refunds,chargebacks${test}`);
+   const legacyReview=current.status==='review'&&!current.review_reason&&!current.settled_at&&current.provider_status==='paid';
+   const payment=await retrieveMolliePayment(frozen,credential,providerId,fetch,legacyReview);
    const verified=verifyMolliePayment(frozen,credential,payment,providerId);
    const [invoice]=await tx`select data from cms_sponsor_records where id=${frozen.source.id} and kind=${frozen.source.kind==='donors'?'donorInvoices':'invoices'} for update`;
-   let review=verified.review||current.status==='review';
+   let review=verified.review||current.status==='review'||!!current.review_reason,reviewReason=current.review_reason||null,recoveredLegacyReview=false;
+   if(verified.review)reviewReason||='reversal';
+   if(legacyReview&&verified.status==='paid'&&!verified.review){
+    if(!invoice||invoice.data.status!=='open'||invoice.data.number!==frozen.source.number||invoice.data.totalCents!==frozen.source.amountCents)reviewReason='invoice-mismatch';
+    else if(!await legacyReviewHasNoCompetingPayment(tx,current,frozen))reviewReason='attempt-conflict';
+    else{review=false;recoveredLegacyReview=true;}
+   }
    // A contradictory late observation must not reactivate an old reservation
    // beside a newer checkout, or roll back the warning on the unique index.
-   const closed=new Set(['failed','canceled','expired']);
-   const others=closed.has(current.status)&&(review||!closed.has(verified.status))?await tx`select id from cms_mollie_payment_attempts where source_kind=${frozen.source.kind} and source_id=${frozen.source.id} and snapshot_bytes::jsonb->>'mode'=${frozen.mode} and id<>${initial.id} and status not in ('failed','canceled','expired') for update`:[];
-   if(others.length){review=true;await tx`update cms_mollie_payment_attempts set status='review',error_code='financial-review-required',updated_at=now() where id in ${tx(others.map(row=>row.id))}`;}
+   const others=closedPaymentStatuses.has(current.status)&&(review||!closedPaymentStatuses.has(verified.status))?await tx`select id from cms_mollie_payment_attempts where source_kind=${frozen.source.kind} and source_id=${frozen.source.id} and snapshot_bytes::jsonb->>'mode'=${frozen.mode} and id<>${initial.id} and status not in ('failed','canceled','expired') for update`:[];
+   if(others.length){review=true;reviewReason||='attempt-conflict';await tx`update cms_mollie_payment_attempts set status='review',review_reason=coalesce(review_reason,'attempt-conflict'),error_code='financial-review-required',updated_at=now() where id in ${tx(others.map(row=>row.id))}`;}
    if(frozen.mode==='live'&&verified.settle&&!current.settled_at&&!review){
-    if(!invoice||invoice.data.status!=='open'||invoice.data.number!==frozen.source.number||invoice.data.totalCents!==frozen.source.amountCents)review=true;
+    if(!invoice||invoice.data.status!=='open'||invoice.data.number!==frozen.source.number||invoice.data.totalCents!==frozen.source.amountCents){review=true;reviewReason||='invoice-mismatch';}
     else{
      await tx`update cms_sponsor_records set data=data||${tx.json({status:'paid',paidAt:new Date().toISOString(),paymentMethod:'mollie',...(frozen.source.kind==='donors'?{paymentReference:providerId}:{})})}::jsonb,version=version+1,updated_at=now() where id=${frozen.source.id}`;
      await tx`update cms_mollie_payment_attempts set settled_at=now() where id=${initial.id} and settled_at is null`;
      await tx`insert into cms_audit(id,actor_id,action,request_id,metadata) values (${randomUUID()},null,'mollie-payment-verified',${initial.id},${tx.json({attemptId:initial.id,providerId,sourceId:frozen.source.id,mode:frozen.mode})})`;
     }
    }
+   if(recoveredLegacyReview&&!review)await tx`insert into cms_audit(id,actor_id,action,request_id,metadata) values (${randomUUID()},null,'mollie-legacy-review-reconciled',${initial.id},${tx.json({attemptId:initial.id,sourceId:frozen.source.id,mode:frozen.mode,evidence:'provider-payment-and-empty-reversal-collections-and-closed-sibling-payments'})})`;
    const status=others.length?current.status:review?'review':current.settled_at?'paid':verified.status;
-   await tx`update cms_mollie_payment_attempts set status=${status},error_code=${review?'financial-review-required':null},provider_status=${verified.status},verified_at=now(),updated_at=now() where id=${initial.id}`;
+   await tx`update cms_mollie_payment_attempts set status=${status},review_reason=${reviewReason},error_code=${review?'financial-review-required':null},provider_status=${verified.status},verified_at=now(),updated_at=now() where id=${initial.id}`;
    // Payment observations are response DTOs too: the live workspace must refresh
    // for pending/test/review outcomes as well as a newly settled live invoice.
    await tx`update cms_domain_revision set version=version+1 where id=true`;
