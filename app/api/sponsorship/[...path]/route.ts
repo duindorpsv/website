@@ -1,3 +1,4 @@
+import {uploadSponsorMailAttachment,downloadSponsorMailAttachment,removeSponsorMailAttachment} from '@/lib/server/sponsor-mail-attachments';
 import {readSponsorConcepts,requestSponsorConcept,sponsorConceptPdfDownload} from '@/lib/server/sponsor-concepts';
 import {readSponsorAgreementComposer,requestSponsorAgreementDelivery,sponsorAgreementComposerPdf} from '@/lib/server/sponsor-agreement-composer';
 import {directoryLookup} from '@/lib/server/directory-lookup';
@@ -14,6 +15,7 @@ import {sponsorLogoUpload,sponsorLogoPreview,cancelSponsorLogoUpload} from '@/li
 import {donorInvoiceDownload} from '@/lib/server/donor-invoices';
 export const runtime='nodejs';export const dynamic='force-dynamic';
 export async function GET(request:Request,{params}:{params:Promise<{path:string[]}>}){try{const path=(await params).path;
+ if(path.length===2&&path[0]==='mail-attachments')return await downloadSponsorMailAttachment(request,path[1]);
  if(path.join('/')==='agreement-composer')return Response.json(await readSponsorAgreementComposer(request),{headers:{'Cache-Control':'private, no-store'}});
  if(path.join('/')==='agreement-composer/pdf')return await sponsorAgreementComposerPdf(request);
  if(path.length===2&&path[0]==='concepts')return Response.json(await readSponsorConcepts(request,path[1]),{headers:{'Cache-Control':'private, no-store'}});
@@ -33,6 +35,7 @@ export async function GET(request:Request,{params}:{params:Promise<{path:string[
  throw new CmsError('missing','Dit onderdeel is niet beschikbaar.',404);
 }catch(error){return errorResponse(error);}}
 export async function POST(request:Request,{params}:{params:Promise<{path:string[]}>}){try{const path=(await params).path;
+ if(path.join('/')==='mail-attachments')return Response.json(await uploadSponsorMailAttachment(request),{headers:{'Cache-Control':'private, no-store'}});
  if(path.join('/')==='agreement-composer')return Response.json(await requestSponsorAgreementDelivery(request,await bodyJson(request,15000)),{headers:{'Cache-Control':'private, no-store'}});
  if(path.length===2&&path[0]==='concepts')return Response.json(await requestSponsorConcept(request,path[1],await bodyJson(request,15000)),{headers:{'Cache-Control':'private, no-store'}});
  if(path.length===2&&path[0]==='logo-uploads')return Response.json(await sponsorLogoUpload(request,path[1]),{headers:{'Cache-Control':'private, no-store'}});
@@ -44,6 +47,7 @@ export async function POST(request:Request,{params}:{params:Promise<{path:string
  throw new CmsError('missing','Deze handeling is niet beschikbaar.',404);
 }catch(error){return errorResponse(error);}}
 export async function DELETE(request:Request,{params}:{params:Promise<{path:string[]}>}){try{const path=(await params).path;
+ if(path.length===2&&path[0]==='mail-attachments')return Response.json(await removeSponsorMailAttachment(request,path[1]),{headers:{'Cache-Control':'private, no-store'}});
  if(path.length===2&&path[0]==='logo-uploads')return Response.json(await cancelSponsorLogoUpload(request,path[1]),{headers:{'Cache-Control':'private, no-store'}});
  throw new CmsError('missing','Deze handeling is niet beschikbaar.',404);
 }catch(error){return errorResponse(error);}}

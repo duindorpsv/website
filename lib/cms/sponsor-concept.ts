@@ -4,7 +4,7 @@ import type {SponsorProposalSnapshot,SponsorContractClubDetails,SponsorTotals} f
 import {calculateSponsorProposalTotals,canManageSponsorship,getSponsorBusinessDetails,getSponsorLinePricing,money,readSponsorship,sponsorDocumentHash} from './sponsorship';
 export type SponsorConceptSnapshot=SponsorProposalSnapshot&{issuer:SponsorContractClubDetails;totals:SponsorTotals};
 export type SponsorConceptSource={proposalId:string;sponsorId:string;version:number;snapshot:SponsorConceptSnapshot;documentHash:string};
-export type SponsorConceptDelivery=SponsorConceptSource&{webhook?:import('./resend-status').ResendDeliveryStatus;id:string;recipient:string;subject:string;message:string;createdAt:string;createdBy?:string;providerId?:string;status:'queued'|'accepted'|'failed'|'cancelled';acceptedAt:string;error:string};
+export type SponsorConceptDelivery=SponsorConceptSource&{attachments?:import('./sponsor-mail-attachments').SponsorMailAttachment[];webhook?:import('./resend-status').ResendDeliveryStatus;id:string;recipient:string;subject:string;message:string;createdAt:string;createdBy?:string;providerId?:string;status:'queued'|'accepted'|'failed'|'cancelled';acceptedAt:string;error:string};
 function ensure(condition:unknown,message:string):asserts condition{if(!condition)throw new Error(message);}
 /** Pure read: capturing a draft never changes proposal status, inventory, contracts or finance. */
 export function getSponsorConceptSource(state:CmsState,actorId:string,proposalId:string,versionOrHistory:number|{deliveryId?:string;version?:number}=1):SponsorConceptSource{

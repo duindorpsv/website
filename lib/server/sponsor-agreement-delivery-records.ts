@@ -1,3 +1,4 @@
+import {frozenSponsorMailAttachmentProjection} from './sponsor-mail-attachments';
 import type {SponsorAgreementDelivery} from '../cms/sponsorship-types';
 import {assertSponsorAgreementDeliverySource,type SponsorAgreementDeliverySource} from '../cms/sponsor-agreement-delivery';
 
@@ -6,7 +7,7 @@ export function agreementDeliverySourceFromRow(row:any):SponsorAgreementDelivery
  assertSponsorAgreementDeliverySource(source);return source;
 }
 export function agreementDeliveryProjection(row:any):SponsorAgreementDelivery{
- return {...agreementDeliverySourceFromRow(row),agreementId:row.agreement_id,id:row.id,recipient:row.recipient,subject:row.subject,message:row.message,createdBy:row.created_by,createdAt:new Date(row.created_at).toISOString(),status:row.status,...(row.accepted_at?{acceptedAt:new Date(row.accepted_at).toISOString()}:{}),...(row.last_error?{error:row.last_error}:{}),...(row.provider_id?{providerId:row.provider_id}:{})};
+ return {...agreementDeliverySourceFromRow(row),attachments:frozenSponsorMailAttachmentProjection(row.extra_attachments),agreementId:row.agreement_id,id:row.id,recipient:row.recipient,subject:row.subject,message:row.message,createdBy:row.created_by,createdAt:new Date(row.created_at).toISOString(),status:row.status,...(row.accepted_at?{acceptedAt:new Date(row.accepted_at).toISOString()}:{}),...(row.last_error?{error:row.last_error}:{}),...(row.provider_id?{providerId:row.provider_id}:{})};
 }
 /** Private staff history; the caller supplies its authorized company scope. */
 export async function readAgreementDeliveryRows(tx:any,sponsorIds:string[]):Promise<SponsorAgreementDelivery[]>{

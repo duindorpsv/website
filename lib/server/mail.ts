@@ -15,7 +15,7 @@ const message = z.object({
   fromAddress:z.string().email().optional(),
   newsletterDeliveryId:z.string().uuid().optional(),
   headers:z.record(z.string().regex(/^[^\r\n]*$/)).optional(),
-  attachments:z.array(z.object({filename:z.string().min(1).max(200).regex(/^[a-zA-Z0-9._-]+$/),content:z.string().min(1).max(8_000_000).regex(/^[A-Za-z0-9+/]*={0,2}$/)}).strict()).max(1).optional(),
+  attachments:z.array(z.object({filename:z.string().min(1).max(200).regex(/^[a-zA-Z0-9._-]+$/),content:z.string().min(1).max(8_000_000).regex(/^[A-Za-z0-9+/]*={0,2}$/)}).strict()).max(6).refine(rows=>rows.reduce((sum,row)=>sum+Buffer.byteLength(row.content,'base64'),0)<=16*1024*1024,'De bijlagen zijn samen te groot.').optional(),
 });
 export class MailProviderError extends CmsError{
   constructor(code:string,message:string,public retryable:boolean,public uncertain:boolean){super(code,message,503);}

@@ -1,3 +1,5 @@
+import {defaultSponsorMailAttachments,freezeSponsorMailAttachments,frozenSponsorMailAttachments} from './sponsor-mail-attachments';
+import {sponsorMailAttachmentIdsSchema} from '../cms/sponsor-mail-attachments';
 import {createHash,randomUUID} from 'node:crypto';
 import {readFile} from 'node:fs/promises';
 import {join} from 'node:path';
@@ -16,7 +18,7 @@ import {conceptSourceFromRow as sourceFromRow,conceptDeliveryProjection as proje
 import {enrichResendDeliveries} from './resend-status';
 const binaryHash=(bytes:Uint8Array)=>createHash('sha256').update(bytes).digest('hex');
 const inputSchema=z.discriminatedUnion('action',[
- z.object({action:z.literal('create'),operationId:z.string().uuid(),expectedHash:z.string().regex(/^[a-f0-9]{64}$/),recipient:z.string().trim().toLowerCase().email().max(254),subject:z.string().trim().min(1).max(180).refine(s=>!/[\r\n]/.test(s)),message:z.string().trim().min(1).max(5000)}).strict(),
+ z.object({attachmentIds:sponsorMailAttachmentIdsSchema.optional(),action:z.literal('create'),operationId:z.string().uuid(),expectedHash:z.string().regex(/^[a-f0-9]{64}$/),recipient:z.string().trim().toLowerCase().email().max(254),subject:z.string().trim().min(1).max(180).refine(s=>!/[\r\n]/.test(s)),message:z.string().trim().min(1).max(5000)}).strict(),
  z.object({action:z.literal('retry'),operationId:z.string().uuid(),deliveryId:z.string().uuid()}).strict()
 ]);
 export async function sponsorPdfAssets(){const root=join(process.cwd(),'public');const [logoPng,bodyFont,boldFont,headingFont,brushFont]=await Promise.all(['assets/logo.png','fonts/club-font-4.ttf','fonts/club-font-7.ttf','fonts/club-font-3.ttf','fonts/club-font-9.ttf'].map(path=>readFile(join(root,path))));return {logoPng,bodyFont,boldFont,headingFont,brushFont};}
@@ -28,7 +30,7 @@ export async function readSponsorConcepts(request:Request,proposalId:string){con
  const rows=await sponsorConceptRows(tx,tx`c.proposal_id=${proposalId}`);
  let source:SponsorConceptSource|null=null,error='';try{source=getSponsorConceptSource((await readDomainStore(tx,p)).state,p.id,proposalId,(rows[0]?.version||0)+1);}catch(reason){error=reason instanceof Error?reason.message:'Dit concept is niet beschikbaar.';}
  const fontUrl=new URL('/fonts/club-font-9.ttf',env().APP_BASE_URL).href;
- return {source,error,html:source?getSponsorConceptHtml(source,fontUrl):'',deliveries:await enrichResendDeliveries<SponsorConceptDelivery>(tx,rows.map(projection),'sponsor-concept-')};
+ return {source,error,defaultAttachments:source?await defaultSponsorMailAttachments(tx,source.sponsorId,{proposalId}):[],html:source?getSponsorConceptHtml(source,fontUrl):'',deliveries:await enrichResendDeliveries<SponsorConceptDelivery>(tx,rows.map(projection),'sponsor-concept-')};
 });}
 /** Intent, immutable document and outbox commit together; source stays a draft. */
 export async function requestSponsorConcept(request:Request,proposalId:string,value:unknown){
@@ -50,10 +52,11 @@ export async function requestSponsorConcept(request:Request,proposalId:string,va
    const [last]=await tx`select coalesce(max(version),0)::int as version from cms_sponsor_concepts where proposal_id=${proposalId}`;
    let source:SponsorConceptSource;try{source=getSponsorConceptSource((await readDomainStore(tx,p)).state,p.id,proposalId,last.version+1);}catch(error){throw new CmsError('validation',error instanceof Error?error.message:'Controleer het concept.',422);}
    if(source.documentHash!==input.expectedHash)throw new CmsError('concept-conflict','Het voorstel of de clubgegevens zijn gewijzigd. Bekijk eerst de nieuwste conceptversie.',409);
+   const extras=await freezeSponsorMailAttachments(tx,source.sponsorId,{proposalId},input.attachmentIds);
    const bytes=await buildSponsorConceptPdf(source,{assets:await sponsorPdfAssets()});id=randomUUID();const fileId=randomUUID(),key='sponsorship/'+digestText(record.sponsor_id)+'/concepts/'+id+'.pdf';
    uploaded.push(key);await putObject(key,bytes,'application/pdf');
    await tx`insert into cms_sponsor_files(id,sponsor_id,kind,storage_key,file_hash,bytes,mime,name,document_hash,created_by) values (${fileId},${record.sponsor_id},'concept-proposal',${key},${binaryHash(bytes)},${bytes.length},'application/pdf',${'Conceptvoorstel-v'+source.version+'.pdf'},${source.documentHash},${p.id})`;
-   await tx`insert into cms_sponsor_concepts(id,proposal_id,sponsor_id,version,snapshot_bytes,document_hash,file_id,recipient,subject,message,created_by,requested_by) values (${id},${proposalId},${source.sponsorId},${source.version},${JSON.stringify(source.snapshot)},${source.documentHash},${fileId},${input.recipient},${input.subject},${input.message},${p.id},${p.id})`;
+   await tx`insert into cms_sponsor_concepts(id,proposal_id,sponsor_id,version,snapshot_bytes,document_hash,file_id,recipient,subject,message,created_by,requested_by,extra_attachments) values (${id},${proposalId},${source.sponsorId},${source.version},${JSON.stringify(source.snapshot)},${source.documentHash},${fileId},${input.recipient},${input.subject},${input.message},${p.id},${p.id},${tx.json(extras)})`;
   }
   await tx`insert into cms_jobs(id,operation_id,kind,payload) values (${randomUUID()},${'sponsor-concept-'+id+'-'+input.operationId},'sponsor-concept-mail',${tx.json({deliveryId:id})}) on conflict(operation_id) do nothing`;
   await tx`insert into cms_audit(id,actor_id,action,record_id,request_id,metadata) values (${randomUUID()},${p.id},${input.action==='retry'?'sponsor-concept-retry':'sponsor-concept-queued'},null,${input.operationId},${tx.json({proposalId,conceptId:id})})`;
@@ -81,7 +84,7 @@ export async function deliverSponsorConcept(deliveryId:string){
   sourceFromRow(row);const [file]=await tx`select * from cms_sponsor_files where id=${row.file_id} and kind='concept-proposal' and sponsor_id=${row.sponsor_id} and document_hash=${row.document_hash}`;
   if(!file)throw new CmsError('concept-document','Het gearchiveerde concept ontbreekt.',409);
   const bytes=await getObject(file.storage_key);if(bytes.length!==Number(file.bytes)||binaryHash(bytes)!==file.file_hash)throw new CmsError('document-integrity','De concept-PDF kon niet worden gecontroleerd.',409);
-  const receipts=await sponsorMail(row.recipient,row.subject,row.message,'sponsor-concept-'+deliveryId,undefined,[{filename:'Duindorp-SV-CONCEPTVOORSTEL-v'+row.version+'.pdf',content:Buffer.from(bytes).toString('base64')}]);
+  const receipts=await sponsorMail(row.recipient,row.subject,row.message,'sponsor-concept-'+deliveryId,undefined,[{filename:'Duindorp-SV-CONCEPTVOORSTEL-v'+row.version+'.pdf',content:Buffer.from(bytes).toString('base64')},...await frozenSponsorMailAttachments(tx,row.sponsor_id,row.extra_attachments)]);
   await tx`update cms_sponsor_concepts set status='accepted',accepted_at=now(),last_error='' where id=${deliveryId}`;await tx`update cms_domain_revision set version=version+1 where id=true`;
   await tx`insert into cms_audit(id,actor_id,action,record_id,request_id,metadata) values (${randomUUID()},null,'sponsor-concept-mail-accepted',null,${deliveryId},${tx.json({proposalId:row.proposal_id,conceptId:deliveryId,providerAccepted:true,providerIds:receipts})})`;
  });}catch(error){await sql.begin(async tx=>{await workspaceLocks(tx);await tx`update cms_sponsor_concepts set status='failed',first_attempt_at=coalesce(first_attempt_at,now()),last_error='De e-mail is niet door de mailprovider bevestigd. Opnieuw proberen gebruikt dezelfde conceptversie.' where id=${deliveryId} and status not in ('accepted','cancelled')`;await tx`update cms_domain_revision set version=version+1 where id=true`;});throw error;}
