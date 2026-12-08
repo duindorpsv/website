@@ -19,6 +19,8 @@ function reminder():SponsorWeeklyActionNote{return {
 /** Local response adapter: navigation and details never queue sponsor mail. */
 async function mockWeeklyNote(page:Page,current:()=>SponsorWeeklyActionNote|undefined){
  const fixture=sponsorV72Fixture(),data=fixture.sponsorship!,note=reminder();
+ data.agreements=[{id:'fictitious-signed-agreement',sponsorId:'sponsor-dg',proposalId:'fictitious-weekly-proposal',number:'WEEKLY-PROBE',version:1,status:'signed',snapshot:{name:'Fictieve bevestigde sponsorafspraken',sponsorName:'Fictieve sponsor',sponsorAddress:'Teststraat 1',sponsorEmail:'sponsor@example.invalid',season:'2026/2027',startDate:'2026-08-01',endDate:'2027-07-31',paymentTerms:'',terms:'',lines:[],discountCents:0,capturedAt:note.createdAt},documentHash:'fictitious-weekly-hash',signatures:[],createdAt:note.createdAt,signedAt:note.createdAt}];
+ data.invoices=[{id:'fictitious-paid-invoice',sponsorId:'sponsor-dg',agreementId:'fictitious-signed-agreement',number:'WEEKLY-PAID-PROBE',issueDate:'2026-11-30',dueDate:'2026-12-07',status:'paid',lines:[],discountCents:0,totalCents:0,paidAt:note.createdAt,paymentMethod:'manual',createdAt:note.createdAt}];
  data.tasks=note.actions.map(action=>({id:action.taskId,sponsorId:action.sponsorId,agreementId:'fictitious-signed-agreement',title:action.title,kind:'other',status:action.status,ownerId:committee,dueDate:action.dueDate,note:'',proofUrl:'',visibleToSponsor:true,createdAt:note.createdAt,completedAt:''}));
  await page.route('**/api/cms/sponsor-workspace?**',async route=>{
   expect(route.request().method()).toBe('GET');
@@ -36,7 +38,9 @@ test('personal weekly note lists assigned actions, explains its mail status and 
  const chip=note.getByRole('button',{name:'E-mailstatus: E-mail verzonden',exact:true});await chip.hover();
  const details=page.getByRole('dialog',{name:'E-mailstatus',exact:true});await expect(details).toBeVisible();await expect(details).toContainText('Wekelijkse herinnering');await expect(details).toContainText('De aflevering is nog niet bevestigd');
  await page.keyboard.press('Escape');await expect(details).toHaveCount(0);
- await note.getByRole('button',{name:'Bekijk uitvoering',exact:true}).click();await expect(page.getByRole('heading',{name:'Een belofte is pas af als hij is uitgevoerd.',exact:true})).toBeVisible();await expect(page.getByRole('button',{name:'Reclamebord plaatsen afronden',exact:true})).toBeVisible();
+ await note.getByRole('button',{name:'Bekijk uitvoering',exact:true}).click();await expect(page.getByRole('heading',{name:'Een belofte is pas af als hij is uitgevoerd.',exact:true})).toBeVisible();
+ const group=page.locator('.sb-task-group').filter({hasText:'Fictieve sponsor'});await expect(group).toHaveCount(1);await expect(group).not.toHaveAttribute('open','');
+ await group.locator('summary').click();await expect(group.getByRole('button',{name:'Reclamebord plaatsen afronden',exact:true})).toBeVisible();
  current=undefined;await page.reload();await expect(page.getByRole('navigation',{name:'Sponsoring onderdelen',exact:true})).toBeVisible();await expect(note).toHaveCount(0);
  current={...reminder(),actions:[]};await page.reload();await expect(page.getByRole('navigation',{name:'Sponsoring onderdelen',exact:true})).toBeVisible();await expect(note).toHaveCount(0);
 });
