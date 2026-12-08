@@ -1,6 +1,6 @@
 # Sponsorafspraken en wekelijkse overzichten
 
-Uitvoering groepeert afspraken per sponsor. **Nog te doen** bevat uitsluitend niet-afgeronde taken waarvan de eigen overeenkomst volledig is ondertekend en bij dezelfde bestaande sponsor hoort. Andere afspraken behouden hun voortgang en staan met **Concept** in **Alle afspraken**. De relatiestatus van een sponsor is geen bewijs van ondertekening.
+Uitvoering groepeert afspraken per sponsor. **Nog te doen** en de navigatieteller bevatten uitsluitend niet-afgeronde taken waarvan de eigen overeenkomst volledig is ondertekend, bij dezelfde bestaande sponsor hoort en waarvan alle actieve facturen betaald zijn. Ondertekende maar nog onbetaalde afspraken behouden hun voortgang en staan met **Wacht op betaling** in **Alle afspraken**. Onbevestigde afspraken staan daar als **Concept**. Het sponsordossier gebruikt dezelfde betaalcontrole en statussen. De relatiestatus van een sponsor is geen bewijs van ondertekening of betaling.
 
 De persoonlijke weekmail blijft eenmaal per week op maandag om 12:00 uur in Europe/Amsterdam gepland. Het overzicht heeft drie vaste onderdelen:
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {isSponsorTaskConfirmed,isSponsorAgreementPaid,selectSponsorWeeklyOverview} from '../../lib/cms/sponsor-action-overview';
+import {getSponsorTaskExecutionStatus,isSponsorTaskConfirmed,isSponsorAgreementPaid,selectSponsorWeeklyOverview} from '../../lib/cms/sponsor-action-overview';
 import type {Sponsor,SponsorAgreement,SponsorInvoice,SponsorProposal,SponsorTask,SponsorshipState} from '../../lib/cms/sponsorship-types';
 import type {CmsState} from '../../lib/cms/types';
 
@@ -14,6 +14,37 @@ function fixture(){
  return {sponsor,agreement,task,invoice,data,state};
 }
 const proposal=(id:string,patch:Partial<SponsorProposal>={}):SponsorProposal=>({id,sponsorId:'sponsor',name:'Voorstel '+id,status:'draft',startDate:'2027-01-01',...patch}) as SponsorProposal;
+
+test('execution waits for payment of the task agreement and distinguishes unsigned concepts',()=>{
+ const {data,task,agreement,invoice}=fixture();
+ assert.equal(getSponsorTaskExecutionStatus(data,task),'ready');
+ for(const invoices of [[],[{...invoice,status:'open'}],[invoice,{...invoice,id:'second',status:'open'}],[{...invoice,agreementId:'other'}],[{...invoice,status:'cancelled'}]]){
+  data.invoices=invoices as SponsorInvoice[];
+  assert.equal(getSponsorTaskExecutionStatus(data,task),'awaiting-payment');
+ }
+ data.invoices=[{...invoice,status:'open',payment:{status:'paid'}} as SponsorInvoice];
+ assert.equal(getSponsorTaskExecutionStatus(data,task),'awaiting-payment','An attempt does not settle the invoice ledger');
+ data.invoices=[invoice];
+ for(const status of ['awaiting-signature','awaiting-club-signature','cancelled'] as const){
+  data.agreements=[{...agreement,status}];assert.equal(getSponsorTaskExecutionStatus(data,task),'concept');
+ }
+ data.agreements=[agreement];
+ assert.equal(getSponsorTaskExecutionStatus(data,{...task,agreementId:'missing'}),'concept');
+ assert.equal(getSponsorTaskExecutionStatus(data,{...task,sponsorId:'another'}),'concept');
+});
+
+test('a payment on one agreement never unlocks another agreement or another sponsor',()=>{
+ const {data,state,task,agreement,invoice,sponsor}=fixture();
+ data.sponsors.push({...sponsor,id:'unpaid-sponsor',name:'Onbetaalde sponsor'});
+ data.agreements.push({...agreement,id:'same-sponsor-unpaid'},{...agreement,id:'other-sponsor-unpaid',sponsorId:'unpaid-sponsor'});
+ data.tasks.push({...task,id:'same-sponsor-task',agreementId:'same-sponsor-unpaid'},{...task,id:'other-sponsor-task',agreementId:'other-sponsor-unpaid',sponsorId:'unpaid-sponsor'});
+ data.invoices.push({...invoice,id:'same-sponsor-invoice',agreementId:'same-sponsor-unpaid',status:'open'},{...invoice,id:'other-sponsor-invoice',agreementId:'other-sponsor-unpaid',sponsorId:'unpaid-sponsor',status:'open'});
+ assert.deepEqual(data.tasks.map(row=>getSponsorTaskExecutionStatus(data,row)),['ready','awaiting-payment','awaiting-payment']);
+ assert.deepEqual(selectSponsorWeeklyOverview(state,'owner').actions.map(row=>row.taskId),['task']);
+ data.invoices[1]={...data.invoices[1],status:'paid'};
+ assert.deepEqual(data.tasks.map(row=>getSponsorTaskExecutionStatus(data,row)),['ready','ready','awaiting-payment']);
+ assert.deepEqual(selectSponsorWeeklyOverview(state,'owner').actions.map(row=>row.taskId).sort(),['same-sponsor-task','task']);
+});
 
 test('task confirmation requires its own signed agreement and a present undeleted matching sponsor',()=>{
  const {data,task,agreement,sponsor}=fixture();

@@ -27,6 +27,16 @@ function agreementPaid(context:OverviewContext,agreementId:string){
  const invoices=context.invoices.get(agreementId)||[];
  return invoices.length>0&&invoices.every(invoice=>invoice.status==='paid');
 }
+export type SponsorTaskExecutionStatus='concept'|'awaiting-payment'|'ready';
+function taskExecutionStatus(context:OverviewContext,task:SponsorTask):SponsorTaskExecutionStatus{
+ const agreement=confirmedAgreement(context,task);
+ return !agreement?'concept':agreementPaid(context,agreement.id)?'ready':'awaiting-payment';
+}
+
+/** Execution starts only after the task's own agreement is fully signed and paid. */
+export function getSponsorTaskExecutionStatus(data:SponsorshipState,task:SponsorTask):SponsorTaskExecutionStatus{
+ return taskExecutionStatus(overviewContext(data),task);
+}
 
 /** A task is confirmed by its own fully signed agreement, never a sponsor's marketing stage. */
 export function isSponsorTaskConfirmed(data:SponsorshipState,task:SponsorTask):boolean{
@@ -48,7 +58,7 @@ export function selectSponsorWeeklyOverview(state:CmsState,userId:string):Sponso
  for(const task of data.tasks){
   if(task.ownerId!==userId||(task.status!=='open'&&task.status!=='in-progress'))continue;
   const agreement=confirmedAgreement(context,task),sponsor=context.sponsors.get(task.sponsorId);
-  if(!agreement||!sponsor||!agreementPaid(context,agreement.id))continue;
+  if(!agreement||!sponsor||taskExecutionStatus(context,task)!=='ready')continue;
   result.actions.push({taskId:task.id,sponsorId:sponsor.id,agreementId:agreement.id,sponsorName:sponsor.name,title:task.title,dueDate:task.dueDate,status:task.status,agreementHash:agreement.documentHash});
  }
  // Once a proposal has a current formal agreement, that agreement represents the
