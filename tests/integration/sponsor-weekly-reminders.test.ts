@@ -10,7 +10,7 @@ import {digestText,readDomainStore} from '../../lib/server/sponsor-store';
 import {scheduleSponsorWeeklyReminders,deliverSponsorWeeklyReminder,readPersonalSponsorWeeklyReminder,markSponsorWeeklyReminderExhausted} from '../../lib/server/sponsor-weekly-reminders';
 import {sponsorWeeklyWindow} from '../../lib/cms/sponsor-weekly-schedule';
 import {queueSponsorReminder} from '../../lib/server/sponsor-reminders';
-import type {Sponsor,SponsorAgreement,SponsorTask} from '../../lib/cms/sponsorship-types';
+import type {Sponsor,SponsorAgreement,SponsorInvoice,SponsorTask} from '../../lib/cms/sponsorship-types';
 import {assertLocalSupabaseTests} from '../helpers/supabase-auth';
 
 assertLocalSupabaseTests();
@@ -50,9 +50,11 @@ test('weekly personal sponsor reminders keep a durable calendar slot, private no
   companyIds.push(sponsorId);
   await sql`insert into cms_sponsor_records(id,kind,sponsor_id,data,snapshot_bytes) values (${agreementId},'agreements',${sponsorId},${sql.json(agreement)},${bytes})`;
   await sql`insert into cms_sponsor_documents(agreement_id,sponsor_id,snapshot_bytes,document_hash,document_version) values (${agreementId},${sponsorId},${bytes},${hash},1)`;
+  const invoice:SponsorInvoice={id:randomUUID(),sponsorId,agreementId,number:'WEEK-INV-'+agreementId,issueDate:'2026-12-01',dueDate:'2026-12-08',status:'paid',lines:[],discountCents:0,totalCents:0,paidAt:now,paymentMethod:'manual',createdAt:now};
+  await sql`insert into cms_sponsor_records(id,kind,sponsor_id,data) values (${invoice.id},'invoices',${sponsorId},${sql.json(invoice)})`;
   const action:SponsorTask={id:randomUUID(),sponsorId,agreementId,title:'Fictief sponsorbord plaatsen',kind:'board',status:'open',ownerId:owner.id,dueDate:'2027-01-08',note:'Een interne notitie die niet in de e-mail hoort.',proofUrl:'',visibleToSponsor:true,createdAt:now,completedAt:''};
   await sql`insert into cms_sponsor_records(id,kind,sponsor_id,data) values (${action.id},'tasks',${sponsorId},${sql.json(action)})`;tasks.push(action.id);
-  return {owner,company,agreement,action};
+  return {owner,company,agreement,invoice,action};
  }
  async function intent(userId:string,now:Date){const [row]=await sql`select * from cms_sponsor_weekly_reminders where user_id=${userId} and week_start=${sponsorWeeklyWindow(now)!.weekStart}::date`;return row;}
  async function changeTask(id:string,value:Record<string,unknown>){await sql`update cms_sponsor_records set data=data||${sql.json(value as any)} where id=${id}`;}
@@ -107,11 +109,10 @@ test('weekly personal sponsor reminders keep a durable calendar slot, private no
   await changeTask(f.action.id,{status:'done'});
  });
  await t.test('pre-send completion or removal never sends an empty or stale email',async()=>{
-  for(const change of ['done','owner','unsigned','deleted']){
+  for(const change of ['done','owner','deleted']){
    const f=await fixture(),now=atNoon();await scheduleSponsorWeeklyReminders(now);const row=await intent(f.owner.id,now);assert.ok(row);const before=requests.length;
    if(change==='done')await changeTask(f.action.id,{status:'done'});
    if(change==='owner')await changeTask(f.action.id,{ownerId:''});
-   if(change==='unsigned')await sql`update cms_sponsor_records set data=jsonb_set(data,'{status}','"awaiting-club-signature"'::jsonb) where id=${f.agreement.id}`;
    if(change==='deleted')await sql`update cms_sponsor_companies set data=data||${sql.json({deletedAt:new Date().toISOString()})} where id=${f.company.id}`;
    await deliverSponsorWeeklyReminder(row.id,now);assert.equal(requests.length,before);assert.equal((await intent(f.owner.id,now)).status,'cancelled');assert.equal(await note(f.owner.id,now),null);await changeTask(f.action.id,{status:'done'});
   }
@@ -130,7 +131,7 @@ test('weekly personal sponsor reminders keep a durable calendar slot, private no
    await scheduleSponsorWeeklyReminders(new Date(now.getTime()+86400000));assert.equal((await intent(f.owner.id,now)).id,row.id,'No replacement intent during the same week');await changeTask(f.action.id,{status:'done'});
   }
  });
- await t.test('ineligible accounts, unsigned agreements and unassigned tasks receive no digest',async()=>{
+ await t.test('ineligible accounts and unassigned tasks receive no actions; unsigned agreements become pending proposals',async()=>{
   const fixtures=await Promise.all(Array.from({length:7},()=>fixture()));
   await sql`update cms_memberships set active=false where user_id=${fixtures[0].owner.id}`;
   await sql`update auth_user set banned=true where id=${fixtures[1].owner.id}`;
@@ -139,13 +140,56 @@ test('weekly personal sponsor reminders keep a durable calendar slot, private no
   await sql`update auth_user set email=${'invalid-'+randomUUID()} where id=${fixtures[4].owner.id}`;
   await sql`update cms_sponsor_records set data=jsonb_set(data,'{status}','"awaiting-club-signature"'::jsonb) where id=${fixtures[5].agreement.id}`;
   await changeTask(fixtures[6].action.id,{ownerId:''});
-  const now=atNoon();await scheduleSponsorWeeklyReminders(now);for(const f of fixtures){assert.equal(await intent(f.owner.id,now),undefined);await changeTask(f.action.id,{status:'done'});}
+  const now=atNoon();await scheduleSponsorWeeklyReminders(now);for(const [index,f] of fixtures.entries()){
+   const row=await intent(f.owner.id,now);
+   if(index===5){assert.ok(row);assert.deepEqual(row.actions,[]);assert.deepEqual(row.pending_proposals.map((value:any)=>value.referenceId),[f.agreement.id]);}
+   else assert.equal(row,undefined);
+   await changeTask(f.action.id,{status:'done'});
+  }
  });
  await t.test('a failed attempt is not retried at 23 hours, nor backfilled into a later week',async()=>{
   const f=await fixture(),now=atNoon();await scheduleSponsorWeeklyReminders(now);const row=await intent(f.owner.id,now);reject=true;await assert.rejects(deliverSponsorWeeklyReminder(row.id,now));reject=false;
   const before=requests.length;await deliverSponsorWeeklyReminder(row.id,new Date(now.getTime()+23*3600000));assert.equal(requests.length,before);assert.equal((await intent(f.owner.id,now)).status,'cancelled');
   const second=await fixture(),following=atNoon();await scheduleSponsorWeeklyReminders(following);const old=await intent(second.owner.id,following);assert.ok(old);await deliverSponsorWeeklyReminder(old.id,new Date(following.getTime()+7*86400000));assert.equal(requests.length,before);assert.equal((await intent(second.owner.id,following)).status,'cancelled');
   await changeTask(f.action.id,{status:'done'});await changeTask(second.action.id,{status:'done'});
+ });
+ await t.test('one personal digest separates paid actions, waiting signatures and waiting invoices',async()=>{
+  const paid=await fixture(),proposal=await fixture(paid.owner),unpaid=await fixture(paid.owner),other=await fixture();
+  await sql`update cms_sponsor_records set data=jsonb_set(data,'{status}','"awaiting-club-signature"'::jsonb) where id=${proposal.agreement.id}`;
+  await sql`update cms_sponsor_records set data=jsonb_set(data,'{status}','"open"'::jsonb) where id=${unpaid.invoice.id}`;
+  const now=atNoon();await scheduleSponsorWeeklyReminders(now);const row=await intent(paid.owner.id,now);assert.ok(row);
+  assert.deepEqual(row.actions.map((value:any)=>value.taskId),[paid.action.id]);
+  assert.deepEqual(row.pending_proposals.map((value:any)=>value.referenceId),[proposal.agreement.id]);
+  assert.deepEqual(row.pending_payments.map((value:any)=>value.referenceId),[unpaid.invoice.id]);
+  const before=requests.length;await deliverSponsorWeeklyReminder(row.id,now);assert.equal(requests.length,before+1);
+  const mail=JSON.parse(requests.at(-1)!.body);
+  assert.ok(mail.text.indexOf('Te doen')<mail.text.indexOf('Afwachtende conceptvoorstellen'));
+  assert.ok(mail.text.indexOf('Afwachtende conceptvoorstellen')<mail.text.indexOf('Afwachtende betalingen'));
+  assert.match(mail.html,/<table/);assert.ok(!mail.text.includes(other.company.name));
+  const frozen=JSON.parse((await intent(paid.owner.id,now)).snapshot_bytes);assert.equal(frozen.version,2);
+  assert.equal(frozen.pendingProposals.length,1);assert.equal(frozen.pendingPayments.length,1);
+  for(const f of [paid,proposal,unpaid,other])await changeTask(f.action.id,{status:'done'});
+ });
+ await t.test('payment-only digests freeze both tables and cancel a stale retry after settlement',async()=>{
+  const f=await fixture();await sql`update cms_sponsor_records set data=jsonb_set(data,'{status}','"open"'::jsonb) where id=${f.invoice.id}`;
+  const now=atNoon();await scheduleSponsorWeeklyReminders(now);const row=await intent(f.owner.id,now);assert.ok(row);assert.deepEqual(row.actions,[]);assert.equal(row.pending_payments.length,1);
+  assert.equal(await note(f.owner.id,now),null,'No unpaid execution task appears in the personal action note');
+  reject=true;await assert.rejects(deliverSponsorWeeklyReminder(row.id,now));reject=false;
+  const frozen=await intent(f.owner.id,now),mail=JSON.parse(requests.at(-1)!.body);
+  assert.match(mail.text,/Afwachtende betalingen/);assert.ok(!mail.text.includes('• '+f.company.name));
+  await assert.rejects(sql`update cms_sponsor_weekly_reminders set pending_payments='[]'::jsonb where id=${row.id}`);
+  await assert.rejects(sql`update cms_sponsor_weekly_reminders set pending_proposals='[{"referenceId":"tamper"}]'::jsonb where id=${row.id}`);
+  const before=requests.length;await sql`update cms_sponsor_records set data=jsonb_set(data,'{status}','"paid"'::jsonb) where id=${f.invoice.id}`;
+  await deliverSponsorWeeklyReminder(row.id,new Date(now.getTime()+60000));assert.equal(requests.length,before);
+  const after=await intent(f.owner.id,now);assert.equal(after.status,'cancelled');assert.equal(after.snapshot_bytes,frozen.snapshot_bytes);
+  await changeTask(f.action.id,{status:'done'});
+ });
+ await t.test('signature-only digest is queued and sent without inventing an execution action',async()=>{
+  const f=await fixture();await sql`update cms_sponsor_records set data=jsonb_set(data,'{status}','"awaiting-signature"'::jsonb) where id=${f.agreement.id}`;
+  const now=atNoon();await scheduleSponsorWeeklyReminders(now);const row=await intent(f.owner.id,now);assert.ok(row);assert.deepEqual(row.actions,[]);assert.equal(row.pending_proposals.length,1);
+  const before=requests.length;await deliverSponsorWeeklyReminder(row.id,now);assert.equal(requests.length,before+1);
+  assert.equal((await intent(f.owner.id,now)).status,'accepted');assert.match(JSON.parse(requests.at(-1)!.body).text,/Afwachtende conceptvoorstellen/);
+  await changeTask(f.action.id,{status:'done'});
  });
  await t.test('expired final claims are reconciled without resending; fresh leases and other job kinds stay untouched',async()=>{
   const f=await fixture(),live=await fixture(),now=atNoon();await scheduleSponsorWeeklyReminders(now);const row=await intent(f.owner.id,now),active=await intent(live.owner.id,now);assert.ok(row);assert.ok(active);

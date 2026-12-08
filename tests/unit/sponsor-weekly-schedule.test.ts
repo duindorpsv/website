@@ -3,7 +3,7 @@ import {test} from 'node:test';
 import {sponsorWeeklyWindow,sponsorWeeklySlotActive,selectSponsorWeeklyActions} from '../../lib/cms/sponsor-weekly-schedule';
 import {createSponsorshipSeed} from '../../lib/cms/sponsorship';
 import {emptyState} from '../../lib/server/records';
-import type {Sponsor,SponsorAgreement,SponsorTask} from '../../lib/cms/sponsorship-types';
+import type {Sponsor,SponsorAgreement,SponsorInvoice,SponsorTask} from '../../lib/cms/sponsorship-types';
 
 test('weekly sponsor schedule is Amsterdam Monday noon across winter, summer and DST transitions',()=>{
  for(const [before,at,week] of [
@@ -31,12 +31,13 @@ test('activation on Tuesday skips its old Monday and persists into the next Mond
  assert.equal(sponsorWeeklySlotActive(sponsorWeeklyWindow(new Date('2026-12-07T11:00:00Z')),'2026-12-07T10:00:00Z'),true,'Monday installation before noon keeps the upcoming noon slot');
 });
 
-test('weekly actions require an explicit owner, unfinished task, existing sponsor and signed matching agreement',()=>{
+test('weekly actions require an explicit owner, unfinished task, existing sponsor and paid signed matching agreement',()=>{
  const state=emptyState();state.sponsorship=createSponsorshipSeed();
  const company={id:'sponsor',name:'Fictieve sponsor',stage:'active',ownerId:'owner'} as Sponsor;
- const agreement={id:'signed',sponsorId:company.id,status:'signed',documentHash:'fixed'} as SponsorAgreement;
+ const agreement={id:'signed',sponsorId:company.id,status:'signed',documentHash:'fixed',snapshot:{name:'Overeenkomst',startDate:''}} as SponsorAgreement;
  const task={id:'task',sponsorId:company.id,agreementId:agreement.id,ownerId:'owner',title:'Logo plaatsen',dueDate:'2026-12-08',status:'open'} as SponsorTask;
  state.sponsorship.sponsors=[company];state.sponsorship.agreements=[agreement];state.sponsorship.tasks=[task];
+ state.sponsorship.invoices=[{id:'invoice',sponsorId:company.id,agreementId:agreement.id,status:'paid'} as SponsorInvoice];
  assert.deepEqual(selectSponsorWeeklyActions(state,'owner').map(a=>a.taskId),['task']);
  assert.equal(selectSponsorWeeklyActions(state,'other').length,0);
  for(const change of [{ownerId:''},{ownerId:'other'},{status:'done'},{agreementId:''},{sponsorId:'other'}]){
