@@ -4,6 +4,7 @@ import {sqlClient} from '../../db';
 import type {CmsState} from '../cms/types';
 import type {Principal} from './permissions';
 import {sponsorWeeklyWindow,sponsorWeeklySlotActive,selectSponsorWeeklyActions} from '../cms/sponsor-weekly-schedule';
+import {selectSponsorWeeklyOverview} from '../cms/sponsor-action-overview';
 import {renderSponsorWeeklyReminder} from '../cms/sponsor-weekly-template';
 import {digestText,readDomainStore,sponsorStaff} from './sponsor-store';
 import {workspaceLocks} from './sponsor-access';
@@ -12,9 +13,15 @@ import {env} from './env';
 
 const worker:Principal={id:'sponsor-weekly-scheduler',name:'Wekelijkse sponsoracties',email:'',roleId:'system',teamScoped:false,teams:[],departments:[],grants:[{module:'sponsors',action:'*'}],mfa:false};
 const actionSchema=z.object({taskId:z.string().min(1),sponsorId:z.string().min(1),agreementId:z.string().min(1),sponsorName:z.string(),title:z.string(),dueDate:z.string(),status:z.enum(['open','in-progress']),agreementHash:z.string()}).strict();
-const snapshotSchema=z.object({version:z.literal(1),userId:z.string(),recipient:z.string().email().max(254),recipientName:z.string(),baseUrl:z.string().url(),actions:z.array(actionSchema).min(1),
+const pendingProposalSchema=z.object({referenceId:z.string().min(1),kind:z.enum(['proposal','agreement']),sponsorId:z.string().min(1),sponsorName:z.string(),title:z.string(),status:z.enum(['draft','sent','accepted','awaiting-signature','awaiting-club-signature']),dueDate:z.string()}).strict();
+const pendingPaymentSchema=z.object({referenceId:z.string().min(1),kind:z.enum(['invoice','unbilled']),sponsorId:z.string().min(1),sponsorName:z.string(),agreementId:z.string().min(1),number:z.string(),title:z.string(),dueDate:z.string(),status:z.enum(['open','unbilled']),amountCents:z.number().int().nonnegative().optional()}).strict();
+const snapshotBase=z.object({userId:z.string(),recipient:z.string().email().max(254),recipientName:z.string(),baseUrl:z.string().url(),
  message:z.object({to:z.array(z.string().email()).length(1),subject:z.string().min(1).max(998),text:z.string().min(1),html:z.string().min(1).max(200000),messageId:z.string(),replyTo:z.string().email(),fromAddress:z.string().email()}).strict()
 }).strict();
+const snapshotSchema=z.discriminatedUnion('version',[
+ snapshotBase.extend({version:z.literal(1),actions:z.array(actionSchema).min(1)}),
+ snapshotBase.extend({version:z.literal(2),actions:z.array(actionSchema),pendingProposals:z.array(pendingProposalSchema),pendingPayments:z.array(pendingPaymentSchema)})
+]).refine(value=>value.actions.length>0||value.version===2&&(value.pendingProposals.length>0||value.pendingPayments.length>0));
 type Snapshot=z.infer<typeof snapshotSchema>;
 type Account={id:string;name:string;email:string};
 export type PersonalSponsorWeeklyReminder={id:string;weekStart:string;createdAt:string;mailStatus:'queued'|'accepted'|'failed'|'cancelled';acceptedAt:string;actions:{taskId:string;sponsorId:string;sponsorName:string;title:string;dueDate:string;status:'open'|'in-progress'}[]};
@@ -53,9 +60,9 @@ export async function scheduleSponsorWeeklyReminders(now:Date=new Date()){
   if(!run.length)return;
   const state=(await readDomainStore(tx,worker)).state;
   for(const account of await accounts(tx)){
-   const actions=selectSponsorWeeklyActions(state,account.id);if(!actions.length)continue;
-   const id=randomUUID(),inserted=await tx`insert into cms_sponsor_weekly_reminders(id,user_id,week_start,actions,created_at)
-    values (${id}::uuid,${account.id},${window.weekStart}::date,${tx.json(actions)},${now}) on conflict(user_id,week_start) do nothing returning id`;
+   const overview=selectSponsorWeeklyOverview(state,account.id);if(!hasEntries(overview))continue;
+   const id=randomUUID(),inserted=await tx`insert into cms_sponsor_weekly_reminders(id,user_id,week_start,actions,pending_proposals,pending_payments,created_at)
+    values (${id}::uuid,${account.id},${window.weekStart}::date,${tx.json(overview.actions)},${tx.json(overview.pendingProposals)},${tx.json(overview.pendingPayments)},${now}) on conflict(user_id,week_start) do nothing returning id`;
    if(!inserted.length)continue;
    await tx`insert into cms_jobs(id,operation_id,kind,payload) values (${randomUUID()},${messageId(id)},'sponsor-weekly-reminder',${tx.json({deliveryId:id})}) on conflict(operation_id) do nothing`;
    await bump(tx);
@@ -75,20 +82,22 @@ export async function readPersonalSponsorWeeklyReminder(tx:any,p:Principal,state
  return {id:row.id,weekStart:week(row.week_start),createdAt:iso(row.created_at),mailStatus:row.status,acceptedAt:iso(row.accepted_at),actions};
 }
 
+function hasEntries(overview:ReturnType<typeof selectSponsorWeeklyOverview>){return overview.actions.length+overview.pendingProposals.length+overview.pendingPayments.length>0;}
 async function context(tx:any,row:any,now:Date){
  const window=sponsorWeeklyWindow(now);
  if(!window||window.weekStart!==week(row.week_start)||!await activeSlot(tx,window)){await cancel(tx,row.id,'Deze wekelijkse herinnering valt buiten de actieve verzendweek.');return null;}
  const [account]=await accounts(tx,row.user_id);
  if(!account){await cancel(tx,row.id,'De gekoppelde medewerker heeft geen actieve toegang of geldig e-mailadres meer.');return null;}
- const state=(await readDomainStore(tx,worker)).state,actions=selectSponsorWeeklyActions(state,account.id);
- if(!actions.length){await cancel(tx,row.id,'Er zijn geen openstaande bevestigde sponsoracties meer.');return null;}
- return {account,state,actions};
+ const state=(await readDomainStore(tx,worker)).state,overview=selectSponsorWeeklyOverview(state,account.id);
+ if(!hasEntries(overview)){await cancel(tx,row.id,'Er staan geen sponsoracties, voorstellen of betalingen meer voor je open.');return null;}
+ return {account,state,...overview};
 }
 function frozen(row:any):Snapshot|null{
  if(typeof row.snapshot_bytes!=='string'||digestText(row.snapshot_bytes)!==row.snapshot_hash)return null;
  try{
   const snapshot=snapshotSchema.parse(JSON.parse(row.snapshot_bytes));
   if(snapshot.userId!==row.user_id||snapshot.message.messageId!==messageId(row.id)||snapshot.message.to[0]!==snapshot.recipient||JSON.stringify(snapshot.actions)!==JSON.stringify(z.array(actionSchema).parse(row.actions)))return null;
+  if(snapshot.version===2&&(JSON.stringify(snapshot.pendingProposals)!==JSON.stringify(z.array(pendingProposalSchema).parse(row.pending_proposals))||JSON.stringify(snapshot.pendingPayments)!==JSON.stringify(z.array(pendingPaymentSchema).parse(row.pending_payments))))return null;
   return snapshot;
  }catch{return null;}
 }
@@ -99,8 +108,11 @@ async function validateFrozen(tx:any,row:any,current:NonNullable<Awaited<ReturnT
  // an uncertain commit or a process crash immediately after API acceptance.
  if(now.getTime()-new Date(row.first_attempt_at).getTime()>=23*3600000){await cancel(tx,row.id,'De veilige herhaaltermijn van deze wekelijkse e-mail is verstreken.');return null;}
  const byId=new Map(current.actions.map(action=>[action.taskId,action]));
+ const proposals=new Map(current.pendingProposals.map(value=>[value.kind+':'+value.referenceId,value]));
+ const payments=new Map(current.pendingPayments.map(value=>[value.kind+':'+value.referenceId,value]));
  const same=snapshot.recipient===current.account.email&&snapshot.recipientName===current.account.name&&snapshot.baseUrl===config.APP_BASE_URL&&snapshot.message.fromAddress===config.MAIL_FROM&&snapshot.message.replyTo===config.MAIL_FROM
-  &&snapshot.actions.every(action=>JSON.stringify(action)===JSON.stringify(byId.get(action.taskId)));
+  &&snapshot.actions.every(action=>JSON.stringify(action)===JSON.stringify(byId.get(action.taskId)))
+  &&(snapshot.version===1||snapshot.pendingProposals.every(value=>JSON.stringify(value)===JSON.stringify(proposals.get(value.kind+':'+value.referenceId)))&&snapshot.pendingPayments.every(value=>JSON.stringify(value)===JSON.stringify(payments.get(value.kind+':'+value.referenceId))));
  if(!same){await cancel(tx,row.id,'De ontvanger of een vastgelegde sponsoractie is gewijzigd.');return null;}
  return snapshot;
 }
@@ -115,11 +127,11 @@ export async function deliverSponsorWeeklyReminder(deliveryId:string,now:Date=ne
    const current=await context(tx,row,now);if(!current)return;
    if(row.first_attempt_at){await validateFrozen(tx,row,current,now);return;}
    const config=env();
-   const rendered=renderSponsorWeeklyReminder({recipientName:current.account.name,weekStart:week(row.week_start),actions:current.actions,baseUrl:config.APP_BASE_URL},current.state.sponsorship!.settings.weeklyActionReminderTemplate);
-   const snapshot=snapshotSchema.parse({version:1,userId:row.user_id,recipient:current.account.email,recipientName:current.account.name,baseUrl:config.APP_BASE_URL,actions:current.actions,
+   const rendered=renderSponsorWeeklyReminder({recipientName:current.account.name,weekStart:week(row.week_start),actions:current.actions,pendingProposals:current.pendingProposals,pendingPayments:current.pendingPayments,baseUrl:config.APP_BASE_URL},current.state.sponsorship!.settings.weeklyActionReminderTemplate);
+   const snapshot=snapshotSchema.parse({version:2,userId:row.user_id,recipient:current.account.email,recipientName:current.account.name,baseUrl:config.APP_BASE_URL,actions:current.actions,pendingProposals:current.pendingProposals,pendingPayments:current.pendingPayments,
     message:{...rendered,to:[current.account.email],messageId:messageId(row.id),replyTo:config.MAIL_FROM,fromAddress:config.MAIL_FROM}});
    const bytes=JSON.stringify(snapshot);
-   await tx`update cms_sponsor_weekly_reminders set actions=${tx.json(current.actions)},snapshot_bytes=${bytes},snapshot_hash=${digestText(bytes)},first_attempt_at=${now},status='queued',last_error='' where id=${deliveryId}::uuid`;
+   await tx`update cms_sponsor_weekly_reminders set actions=${tx.json(current.actions)},pending_proposals=${tx.json(current.pendingProposals)},pending_payments=${tx.json(current.pendingPayments)},snapshot_bytes=${bytes},snapshot_hash=${digestText(bytes)},first_attempt_at=${now},status='queued',last_error='' where id=${deliveryId}::uuid`;
    await bump(tx);
   });
   await sql.begin(async tx=>{

@@ -14,11 +14,11 @@ export const sponsorWeeklyReminderRuns=pgTable('cms_sponsor_weekly_reminder_runs
 // The message and action snapshot are frozen before the first provider call.
 export const sponsorWeeklyReminders=pgTable('cms_sponsor_weekly_reminders',{
  id:uuid('id').primaryKey(),userId:text('user_id').notNull().references(()=>user.id),weekStart:date('week_start',{mode:'string'}).notNull(),
- actions:jsonb('actions').notNull(),snapshotBytes:text('snapshot_bytes'),snapshotHash:text('snapshot_hash'),
+ actions:jsonb('actions').notNull(),pendingProposals:jsonb('pending_proposals').notNull().default([]),pendingPayments:jsonb('pending_payments').notNull().default([]),snapshotBytes:text('snapshot_bytes'),snapshotHash:text('snapshot_hash'),
  status:text('status').notNull().default('queued'),firstAttemptAt:time('first_attempt_at'),acceptedAt:time('accepted_at'),lastError:text('last_error').notNull().default(''),createdAt:time('created_at').notNull().defaultNow()
 },t=>[uniqueIndex('sponsor_weekly_user_week_idx').on(t.userId,t.weekStart),
  check('sponsor_weekly_monday_check',sql`extract(isodow from ${t.weekStart})=1`),
- check('sponsor_weekly_actions_check',sql`jsonb_typeof(${t.actions})='array' and jsonb_array_length(${t.actions})>0`),
+ check('sponsor_weekly_actions_check',sql`jsonb_typeof(${t.actions})='array' and jsonb_typeof(${t.pendingProposals})='array' and jsonb_typeof(${t.pendingPayments})='array' and jsonb_array_length(${t.actions})+jsonb_array_length(${t.pendingProposals})+jsonb_array_length(${t.pendingPayments})>0`),
  check('sponsor_weekly_status_check',sql`${t.status} in ('queued','accepted','failed','cancelled')`),
  check('sponsor_weekly_snapshot_check',sql`(${t.firstAttemptAt} is null and ${t.snapshotBytes} is null and ${t.snapshotHash} is null) or (${t.firstAttemptAt} is not null and ${t.snapshotBytes} is not null and ${t.snapshotHash} is not null and ${t.snapshotHash} ~ '^[a-f0-9]{64}$')`),
  check('sponsor_weekly_accepted_check',sql`(${t.status}='accepted')=(${t.acceptedAt} is not null)`)
