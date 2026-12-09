@@ -1,5 +1,6 @@
 'use client';
 import {RecordAction} from './record-action';
+import {createRefreshQueue,startCompletionPolling} from '@/lib/cms/refresh-queue';
 import {SponsorMailAttachments} from './sponsor-mail-attachments';
 import type {SponsorMailAttachment} from '@/lib/cms/sponsor-mail-attachments';
 import {useCallback,useEffect,useRef,useState,type FormEvent} from 'react';
@@ -23,11 +24,24 @@ export function SponsorConceptComposer({proposalId,initialDeliveryId,onClose}:{p
  const historical=!!initialDeliveryId,proposal=state.sponsorship?.proposals.find(row=>row.id===proposalId);
  const revising=(proposal?.revisionNumber||1)>1;
  const mounted=useRef(true),operation=useRef<SponsorConceptIntent|undefined>(undefined);
- const load=useCallback(async()=>{const response=await fetch('/api/sponsorship/concepts/'+encodeURIComponent(proposalId),{cache:'no-store',signal:contextSignal()}),value=await response.json();if(!response.ok)throw new Error(value.message||'Het concept kon niet worden geladen.');if(mounted.current){setPrepared(value);operation.current=refreshSponsorConceptIntent(operation.current,(value.deliveries||[]).map((row:SponsorConceptDelivery)=>row.id));}return value as Prepared;},[proposalId,contextSignal]);
- // The provider recreates contextSignal on render. Keep polling attached to the
- // active context without repeatedly replacing edited message fields.
- const loader=useRef(load);loader.current=load;
- useEffect(()=>{mounted.current=true;void loader.current().catch(reason=>{if(mounted.current)setError(reason.message)});const timer=setInterval(()=>{void loader.current().catch(()=>{})},5000);return()=>{mounted.current=false;clearInterval(timer)}},[proposalId]);
+ const activeProposal=useRef(proposalId);activeProposal.current=proposalId;
+ const load=useCallback(async(signal:AbortSignal)=>{
+  const context=contextSignal();let response:Response,value:Prepared;
+  try{response=await fetch('/api/sponsorship/concepts/'+encodeURIComponent(proposalId),{cache:'no-store',signal:AbortSignal.any([signal,context])});value=await response.json();}
+  catch(reason){if(signal.aborted||context.aborted)return;throw reason;}
+  if(signal.aborted||context.aborted||!mounted.current||activeProposal.current!==proposalId)return;
+  if(!response.ok)throw new Error((value as {message?:string}).message||'Het concept kon niet worden geladen.');
+  setPrepared(value);operation.current=refreshSponsorConceptIntent(operation.current,value.deliveries.map(row=>row.id));
+ },[proposalId,contextSignal]);
+ const read=useRef(load);read.current=load;
+ const refreshQueue=useRef<ReturnType<typeof createRefreshQueue>|null>(null);
+ if(!refreshQueue.current)refreshQueue.current=createRefreshQueue(signal=>read.current(signal));
+ const loader=useRef(()=>refreshQueue.current!.refresh(true));
+ useEffect(()=>{
+  mounted.current=true;
+  const stop=startCompletionPolling(()=>refreshQueue.current!.refresh(),5000,reason=>{if(mounted.current)setError(reason instanceof Error?reason.message:'Het concept kon niet worden geladen.')});
+  return()=>{mounted.current=false;stop();refreshQueue.current!.cancel();};
+ },[proposalId]);
  const delivery=prepared?.deliveries.find(row=>row.id===deliveryId),source=delivery||(!deliveryId?prepared?.source:null);
  useEffect(()=>{if(delivery){setRecipient(delivery.recipient);setSubject(delivery.subject);setMessage(delivery.message);setAttachments(delivery.attachments||[])}else if(source){setAttachments(prepared?.defaultAttachments||[]);setRecipient(source.snapshot.sponsorEmail);setSubject(`${revising?'Herzien conceptvoorstel':'Conceptvoorstel'} · ${source.snapshot.name} | Duindorp SV`.slice(0,180));setMessage(`Beste sponsor,\n\nHierbij ontvang je ons ${revising?'herziene conceptvoorstel':'conceptvoorstel'} voor ${source.snapshot.name}. We bespreken graag of de voorgestelde samenwerking aansluit bij jouw wensen.\n\nJe hoeft dit conceptvoorstel niet te ondertekenen. Laat gerust weten welke aanvullingen of wijzigingen je wilt bespreken.\n\nMet sportieve groet,\nTeam Sponsoring · Duindorp SV`)}},[deliveryId,source?.documentHash]);
  async function send(event?:FormEvent,retryId?:string){

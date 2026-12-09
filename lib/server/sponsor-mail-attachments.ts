@@ -108,12 +108,20 @@ export async function freezeSponsorMailAttachments(tx:any,sponsorId:string,targe
  }
  sponsorMailAttachmentsSchema.parse(frozen.map(({fileHash:_hash,...metadata})=>metadata));return frozen;
 }
-export async function frozenSponsorMailAttachments(tx:any,sponsorId:string,value:unknown){
+export async function frozenSponsorMailAttachmentSources(tx:any,sponsorId:string,value:unknown){
  const entries=z.array(frozenSchema).max(5).parse(value||[]);sponsorMailAttachmentsSchema.parse(entries.map(({fileHash:_hash,...metadata})=>metadata));
- const result:{filename:string;content:string}[]=[];
+ const result:{entry:FrozenSponsorMailAttachment;storageKey:string}[]=[];
  for(const entry of entries){const [row]=await tx`select * from cms_sponsor_mail_attachments where id=${entry.id}::uuid`;
   if(!row||row.sponsor_id!==null&&row.sponsor_id!==sponsorId||!isDeepStrictEqual({...sponsorMailAttachmentProjection(row),fileHash:row.file_hash},entry))throw new CmsError('attachment-integrity','De vaste bijlageregistratie kon niet worden gecontroleerd.',409);
-  const bytes=await getObject(row.storage_key);if(bytes.length!==entry.bytes||hash(bytes)!==entry.fileHash)throw new CmsError('attachment-integrity','Een vaste bijlage kon niet worden gecontroleerd.',409);
+  result.push({entry,storageKey:row.storage_key});
+ }return result;
+}
+/** Fetch sealed bytes independently of a write transaction; validate registrations again before sending. */
+export async function fetchFrozenSponsorMailAttachments(sources:Awaited<ReturnType<typeof frozenSponsorMailAttachmentSources>>){
+ const result:{filename:string;content:string}[]=[];
+ for(const {entry,storageKey} of sources){
+  const bytes=await getObject(storageKey);if(bytes.length!==entry.bytes||hash(bytes)!==entry.fileHash)throw new CmsError('attachment-integrity','Een vaste bijlage kon niet worden gecontroleerd.',409);
   result.push({filename:entry.name,content:Buffer.from(bytes).toString('base64')});
  }return result;
 }
+export async function frozenSponsorMailAttachments(tx:any,sponsorId:string,value:unknown){return fetchFrozenSponsorMailAttachments(await frozenSponsorMailAttachmentSources(tx,sponsorId,value));}
