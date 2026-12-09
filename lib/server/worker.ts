@@ -30,14 +30,16 @@ import {analyzeNewsSession,processNewsBatch,failNewsJob,cleanExpiredNews} from '
 import {CmsError} from './errors';
 import {processSportlinkSync} from './sportlink-sync';
 import {createWorkerLeaseRenewal,type WorkerStage} from './worker-watchdog';
+import {createWorkerStorageGuard,workerStorageFingerprint} from './worker-storage-guard';
 type WorkerProgress=(stage:WorkerStage)=>void;
 const ignoreProgress:WorkerProgress=()=>{};
+const workerStorageReady=createWorkerStorageGuard(storageReady,()=>workerStorageFingerprint(env()));
 /** Only the worker that still owns the task may keep its lease and readiness heartbeat alive. */
 export async function renewJobLease(jobId:string,workerId:string){return sqlClient()`with owned as (update cms_jobs set lease_until=now()+interval '60 seconds' where id=${jobId} and lease_owner=${workerId} and status='processing' returning id) insert into cms_heartbeats(id,at) select 'worker',now() from owned where true on conflict(id) do update set at=excluded.at returning id`;}
 export async function runOnce(workerId = crypto.randomUUID(),progress:WorkerProgress=ignoreProgress) {
     const sql = sqlClient();
     progress('storage');
-    await storageReady();
+    await workerStorageReady();
     progress('claim');
     await sql `insert into cms_heartbeats(id,at) values ('worker',now()) on conflict(id) do update set at=now()`;
     const claimed = await sql `update cms_jobs set status='processing',lease_owner=${workerId},lease_until=now()+interval '60 seconds',attempts=attempts+1 where id=(select id from cms_jobs where (status='pending' or (status='processing' and lease_until<now())) and run_at<=now() and attempts<max_attempts order by case when kind='auth-code-mail' then 0 when kind in ('publish','sponsor-final-pdf') then 1 when kind in ('sponsor-notification','sponsor-weekly-reminder') then 3 else 2 end,run_at,id for update skip locked limit 1) returning *`;

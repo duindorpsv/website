@@ -1,3 +1,4 @@
+import {publicClientState} from '@/lib/cms/public-client-state';
 import {cache} from 'react';
 import {publicVacancies} from '@/lib/server/vacancy-store';
 const vacancyList=cache(()=>publicVacancies());
@@ -65,5 +66,5 @@ export default async function Page({ params,searchParams }: { params: Promise<{c
  const heroLayout=pickHeroLayout(heroPreview??visit?.get(HERO_VISIT_COOKIE)?.value,Math.random(),enabled,catalog);
  const photoPreview=resolveHeroPhoto(query.photo,heroLayout,enabled,catalog);
  const heroPhoto=photoPreview??pickHeroPhoto(heroLayout,heroPreview?undefined:visit?.get(HERO_PHOTO_COOKIE)?.value,Math.random(),enabled,catalog);
- return <ClubSite initialVacancies={vacancies} archiveState={archiveState} key={`${concept}-${path}`} concept="clubmuur" initialState={state} section={section} contentPath={contentPage?path:undefined} headerDesign={headerDesign} heroLayout={heroLayout} heroPhoto={heroPhoto} heroPreview={!!heroPreview||!!photoPreview}/>;
+ return <ClubSite initialVacancies={vacancies} archiveState={archiveState} key={`${concept}-${path}`} concept="clubmuur" initialState={publicClientState(state)} section={section} contentPath={contentPage?path:undefined} headerDesign={headerDesign} heroLayout={heroLayout} heroPhoto={heroPhoto} heroPreview={!!heroPreview||!!photoPreview}/>;
 }

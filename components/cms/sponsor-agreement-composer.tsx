@@ -1,5 +1,6 @@
 'use client';
 import {RecordAction} from './record-action';
+import {createRefreshQueue,startCompletionPolling} from '@/lib/cms/refresh-queue';
 import {SponsorMailAttachments} from './sponsor-mail-attachments';
 import type {SponsorMailAttachment} from '@/lib/cms/sponsor-mail-attachments';
 
@@ -28,15 +29,30 @@ export function SponsorAgreementComposer({target,onClose,onSent}:{target:Sponsor
  const mounted=useRef(true),operation=useRef<SponsorConceptIntent|undefined>(undefined),sending=useRef(false),resend=useRef<Pick<SponsorAgreementDelivery,'agreementId'|'documentHash'|'recipient'|'subject'|'message'>|null>(null);
  const currentTarget={...(target.proposalId?{proposalId:target.proposalId}:{}),...(agreementId?{agreementId}:{}),...(deliveryId?{deliveryId}:{})};
  const currentQuery=queryFor(currentTarget),activeQuery=useRef('');activeQuery.current=currentQuery;
- const load=useCallback(async()=>{
-  const response=await fetch('/api/sponsorship/agreement-composer?'+currentQuery,{cache:'no-store',signal:contextSignal()}),value=await response.json();
-  if(!response.ok)throw new Error(value.message||'De sponsorovereenkomst kon niet worden geladen.');
-  if(mounted.current&&activeQuery.current===currentQuery){setPrepared(value);operation.current=refreshSponsorConceptIntent(operation.current,(value.deliveries||[]).map((row:SponsorAgreementDelivery)=>row.id));}
-  return value as Prepared;
- },[currentQuery,contextSignal]);
- const loader=useRef(load);loader.current=load;
+ const preparedValue=useRef<Prepared|null>(null),preparedQuery=useRef('');
+ const load=useCallback(async(signal:AbortSignal)=>{
+  const context=contextSignal(),statusOnly=!!deliveryId&&preparedQuery.current===currentQuery&&!!preparedValue.current;
+  let response:Response,value:Prepared|Pick<Prepared,'deliveries'>;
+  try{response=await fetch('/api/sponsorship/agreement-composer?'+currentQuery+(statusOnly?'&statusOnly=1':''),{cache:'no-store',signal:AbortSignal.any([signal,context])});value=await response.json();}
+  catch(reason){if(signal.aborted||context.aborted)return;throw reason;}
+  if(signal.aborted||context.aborted||!mounted.current||activeQuery.current!==currentQuery)return;
+  if(!response.ok)throw new Error((value as {message?:string}).message||'De sponsorovereenkomst kon niet worden geladen.');
+  // Recorded documents are immutable. Poll their delivery/webhook status without
+  // rebuilding the HTML preview and reloading the same attachment information.
+  const next=statusOnly?{...preparedValue.current!,deliveries:value.deliveries}:value as Prepared;
+  preparedQuery.current=currentQuery;preparedValue.current=next;setPrepared(next);
+  operation.current=refreshSponsorConceptIntent(operation.current,next.deliveries.map(row=>row.id));
+ },[currentQuery,contextSignal,deliveryId]);
+ const read=useRef(load);read.current=load;
+ const refreshQueue=useRef<ReturnType<typeof createRefreshQueue>|null>(null);
+ if(!refreshQueue.current)refreshQueue.current=createRefreshQueue(signal=>read.current(signal));
+ const loader=useRef(()=>refreshQueue.current!.refresh(true));
  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[]);
- useEffect(()=>{setPrepared(null);void loader.current().catch(reason=>{if(mounted.current)setError(reason instanceof Error?reason.message:'De sponsorovereenkomst kon niet worden geladen.')});const timer=setInterval(()=>{void loader.current().catch(()=>{})},5000);return()=>clearInterval(timer)},[currentQuery]);
+ useEffect(()=>{
+  preparedValue.current=null;preparedQuery.current='';setPrepared(null);
+  const stop=startCompletionPolling(()=>refreshQueue.current!.refresh(),5000,reason=>{if(mounted.current)setError(reason instanceof Error?reason.message:'De sponsorovereenkomst kon niet worden geladen.')});
+  return()=>{stop();refreshQueue.current!.cancel();};
+ },[currentQuery]);
  const source=prepared?.source,delivery=prepared?.deliveries.find(row=>row.id===deliveryId);
  const agreement=state.sponsorship?.agreements.find(row=>row.id===(agreementId||source?.agreementId));
  const awaitingSignature=agreement?.status==='awaiting-signature'&&agreement.signatures.length===0;
@@ -71,10 +87,10 @@ export function SponsorAgreementComposer({target,onClose,onSent}:{target:Sponsor
    confirmedId=result.id;operation.current=confirmSponsorConceptIntent(operation.current,result.id);
    if(!mounted.current)return;
    resend.current=null;setAgreementId(result.agreementId);setDeliveryId(result.id);notify('Sponsorovereenkomst staat in de verzendwachtrij.');onSent?.(result.agreementId);
-   // Fetch the committed receipt directly: React has not rendered the new target yet.
-   const response=await fetch('/api/sponsorship/agreement-composer?'+queryFor({agreementId:result.agreementId,deliveryId:result.id}),{cache:'no-store',signal:contextSignal()});
-   if(!response.ok)throw new Error('De verzendstatus kon nog niet worden vernieuwd.');
-   const value=await response.json();if(mounted.current){setPrepared(value);operation.current=refreshSponsorConceptIntent(operation.current,(value.deliveries||[]).map((row:SponsorAgreementDelivery)=>row.id));await reload();}
+   // Changing the target starts one receipt read; the old preview/poll is
+   // cancelled by that effect instead of racing another full request here.
+   activeQuery.current=queryFor({...(target.proposalId?{proposalId:target.proposalId}:{}),agreementId:result.agreementId,deliveryId:result.id});
+   setPrepared(null);await reload();
   }catch(reason){if(mounted.current)setError(confirmedId||operation.current?.deliveryId?'De sponsorovereenkomst staat in de verzendwachtrij. De verzendstatus kon nog niet worden vernieuwd.':reason instanceof Error?reason.message:'De sponsorovereenkomst kon niet worden verstuurd.')}
   finally{sending.current=false;if(mounted.current)setBusy(false)}
  }
