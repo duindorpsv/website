@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {after, test} from 'node:test';
+import {readFile} from 'node:fs/promises';
+import postgres from 'postgres';
+import {databaseOptions} from '../../lib/server/database-config';
 import {sqlClient, closeDb} from '../../db';
 import {assertLocalSupabaseTests} from '../helpers/supabase-auth';
 
@@ -8,11 +11,11 @@ assertLocalSupabaseTests();
 const sql = sqlClient();
 after(closeDb);
 const hash = (value: string) => createHash('sha256').update(value).digest('hex');
-async function rollbackFixture(work: (tx: any) => Promise<void>) {
+async function rollbackFixture(work: (tx: any) => Promise<void>, connection = sql) {
   const rollback = new Error('Rollback isolated signing-link fixture');
-  await assert.rejects(sql.begin(async tx => {await work(tx); throw rollback;}), error => error === rollback);
+  await assert.rejects(connection.begin(async tx => {await work(tx); throw rollback;}), error => error === rollback);
 }
-async function fixture(tx: any, options: {expired?: boolean; documentVersion?: number} = {}) {
+async function fixture(tx: any, options: {ageDays?: number; documentVersion?: number} = {}) {
   const actorId = crypto.randomUUID(), sponsorId = crypto.randomUUID(), agreementId = crypto.randomUUID(), deliveryId = crypto.randomUUID(), linkId = crypto.randomUUID(), challengeId = crypto.randomUUID(), signatureId = crypto.randomUUID();
   const recipient = 'external-' + crypto.randomUUID() + '@example.invalid', bytes = JSON.stringify({sponsorEmail: recipient}), documentHash = hash(bytes);
   await tx`insert into auth_user(id,name,email) values (${actorId},'Fictieve clubondertekenaar',${actorId + '@example.invalid'})`;
@@ -21,7 +24,7 @@ async function fixture(tx: any, options: {expired?: boolean; documentVersion?: n
   await tx`insert into cms_sponsor_records(id,kind,sponsor_id,data,snapshot_bytes) values (${agreementId},'agreements',${sponsorId},${tx.json({id: agreementId, sponsorId, status: 'awaiting-signature', signatures: [], snapshot: JSON.parse(bytes), documentHash, version: 1})},${bytes})`;
   await tx`insert into cms_sponsor_documents(agreement_id,sponsor_id,snapshot_bytes,document_hash,document_version) values (${agreementId},${sponsorId},${bytes},${documentHash},1)`;
   await tx`insert into cms_sponsor_deliveries(id,sponsor_id,user_id,reference_id,kind,status) values (${deliveryId},${sponsorId},null,${agreementId},'document-agreement','accepted')`;
-  await tx`insert into cms_sponsor_signing_links(id,agreement_id,sponsor_id,document_hash,document_version,recipient,user_id,source_kind,delivery_id,created_by,created_at,expires_at,token_hash) values (${linkId},${agreementId},${sponsorId},${documentHash},${options.documentVersion || 1},${recipient},null,'document-agreement',${deliveryId},${actorId},now()-${options.expired ? 8 : 0}*interval '1 day',now()+${options.expired ? -1 : 7}*interval '1 day',${hash(linkId)})`;
+  await tx`insert into cms_sponsor_signing_links(id,agreement_id,sponsor_id,document_hash,document_version,recipient,user_id,source_kind,delivery_id,created_by,created_at,expires_at,token_hash) values (${linkId},${agreementId},${sponsorId},${documentHash},${options.documentVersion || 1},${recipient},null,'document-agreement',${deliveryId},${actorId},now()-${options.ageDays ?? 0}*interval '24 hours',now()+${7 - (options.ageDays ?? 0)}*interval '24 hours',${hash(linkId)})`;
   await tx`insert into cms_sponsor_signing_challenges(id,agreement_id,sponsor_id,user_id,signing_link_id,party,email,document_hash,code_hash,status,issued_at,consumed_at,mail_status,expires_at) values (${challengeId},${agreementId},${sponsorId},null,${linkId},'sponsor',${recipient},${documentHash},${hash(challengeId)},'consumed',now(),now(),'accepted',now()+interval '10 minutes')`;
   const proof = {id: signatureId, userId: 'sponsor-email-link:' + linkId, party: 'sponsor', email: recipient, documentHash, challengeId, verification: 'email-otp', consent: true, demo: false, name: 'Fictieve externe ondertekenaar', function: 'Directeur', at: new Date().toISOString(), verifiedAt: new Date().toISOString(), ipAddress: ''};
   const insert = (query: any = tx, changes: Record<string, unknown> = {}) => query`insert into cms_sponsor_signatures(id,agreement_id,user_id,signing_link_id,party,document_hash,challenge_id,proof) values (${signatureId},${agreementId},null,${linkId},'sponsor',${documentHash},${challengeId},${query.json({...proof, ...changes})})`;
@@ -62,7 +65,7 @@ test('external signature insertion rechecks recipient, delivery, expiry and cons
   for (const invalidate of invalidations) {
     await assert.rejects(tx.savepoint(async (query: any) => {await invalidate(query); await f.insert(query);}));
   }
-  for (const options of [{expired: true}, {documentVersion: 2}]) {
+  for (const options of [{ageDays: 8}, {documentVersion: 2}]) {
     const invalid = await fixture(tx, options);
     await assert.rejects(tx.savepoint((query: any) => invalid.insert(query)), /niet meer geldig/);
   }
@@ -97,3 +100,40 @@ test('database guard rejects the external signer email as club signer and preser
   await tx`update cms_sponsor_signing_challenges set user_id=${f.actorId} where id=${portalClubChallenge}`;
   await insertPortalClub(tx, f.actorId);
 }));
+
+test('migration extends only outstanding invitations to day 90 and keeps the original token and immutability guard', async () => {
+  const url = new URL(process.env.MIGRATION_DATABASE_URL!);
+  assert.ok(['127.0.0.1', 'localhost'].includes(url.hostname) && ['/postgres', '/duindorp_test'].includes(url.pathname));
+  const migration = await readFile(new URL('../../db/migrations/0038_sponsor_signing_90_days.sql', import.meta.url), 'utf8');
+  const admin = postgres(url.href, databaseOptions(1));
+  try {
+    await rollbackFixture(async tx => {
+      const expired = await fixture(tx, {ageDays: 12}), active = await fixture(tx, {ageDays: 2});
+      const tooOld = await fixture(tx, {ageDays: 90}), wrongVersion = await fixture(tx, {documentVersion: 2});
+      const revoked = await fixture(tx), used = await fixture(tx), signed = await fixture(tx);
+      const cancelled = await fixture(tx), unsent = await fixture(tx), deleted = await fixture(tx);
+      await tx`update cms_sponsor_signing_links set revoked_at=now() where id=${revoked.linkId}`;
+      await tx`update cms_sponsor_signing_links set consumed_at=now() where id=${used.linkId}`;
+      await signed.insert();
+      await tx`update cms_sponsor_records set data=data||'{"status":"cancelled"}'::jsonb where id=${cancelled.agreementId}`;
+      await tx`update cms_sponsor_deliveries set status='cancelled' where id=${unsent.deliveryId}`;
+      await tx`update cms_sponsor_companies set data=data||'{"deletedAt":"2026-12-01"}'::jsonb where id=${deleted.sponsorId}`;
+      await tx.unsafe(migration);
+      await tx.unsafe(migration);
+      const remaining = async (id: string) => {
+        const [row] = await tx`select token_hash, extract(epoch from (expires_at-now()))::int as seconds from cms_sponsor_signing_links where id=${id}`;
+        assert.equal(row.token_hash, hash(id));
+        return row.seconds / 86400;
+      };
+      assert.equal(await remaining(expired.linkId), 78);
+      assert.equal(await remaining(active.linkId), 88);
+      assert.equal(await remaining(tooOld.linkId), -83);
+      for (const skipped of [revoked, used, signed, cancelled, unsent, deleted, wrongVersion]) {
+        assert.equal(await remaining(skipped.linkId), 7);
+      }
+      await assert.rejects(tx.savepoint((q: any) => q`update cms_sponsor_signing_links set expires_at=now() where id=${expired.linkId}`), /onveranderlijk/);
+      await expired.insert();
+      await assert.rejects(tx.savepoint((q: any) => tooOld.insert(q)), /niet meer geldig/);
+    }, admin);
+  } finally {await admin.end();}
+});

@@ -35,8 +35,9 @@ export async function prepareSponsorSigningLink(tx:any,input:LinkInput){
   return existing;
  }
  const row={id:randomUUID(),agreement_id:input.agreementId,sponsor_id:input.sponsorId,document_hash:input.documentHash,recipient:input.recipient.toLowerCase(),source_kind:input.sourceKind,delivery_id:input.deliveryId};
- const tokenHash=digest(tokenFor(row)),expiresAt=new Date(Date.now()+7*86400_000);
- const [created]=await tx`insert into cms_sponsor_signing_links(id,agreement_id,sponsor_id,document_hash,document_version,recipient,user_id,source_kind,delivery_id,created_by,expires_at,token_hash) values (${row.id},${input.agreementId},${input.sponsorId},${input.documentHash},${input.documentVersion},${row.recipient},${input.userId},${input.sourceKind},${input.deliveryId},${input.createdBy},${expiresAt},${tokenHash}) returning *`;
+ // Use the same database clock as created_at, even across a daylight saving change.
+ const tokenHash=digest(tokenFor(row));
+ const [created]=await tx`insert into cms_sponsor_signing_links(id,agreement_id,sponsor_id,document_hash,document_version,recipient,user_id,source_kind,delivery_id,created_by,expires_at,token_hash) values (${row.id},${input.agreementId},${input.sponsorId},${input.documentHash},${input.documentVersion},${row.recipient},${input.userId},${input.sourceKind},${input.deliveryId},${input.createdBy},now()+90*interval '24 hours',${tokenHash}) returning *`;
  return created;
 }
 export function sponsorSigningMailInstruction(row:any){return 'Bekijk en onderteken de overeenkomst via je persoonlijke link. Inloggen in het portaal is niet nodig. Je bevestigt je ondertekening met een e-mailcode. De link is geldig tot '+new Date(row.expires_at).toLocaleString('nl-NL',{timeZone:'Europe/Amsterdam',dateStyle:'long',timeStyle:'short'})+'.';}

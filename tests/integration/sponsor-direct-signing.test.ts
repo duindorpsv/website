@@ -45,9 +45,11 @@ test('a mailed agreement can be signed without an account, with bounded recipien
   await t.test('provider retry keeps the identical direct link and PDF; no account is created',async()=>{
    await assert.rejects(deliverSponsorAgreementDelivery(delivery.id));
    const [prepared]=await sql`select * from cms_sponsor_signing_links where source_kind='agreement-delivery' and delivery_id=${delivery.id}`;assert.ok(prepared);linkId=prepared.id;
+   assert.equal(prepared.expires_at.getTime()-prepared.created_at.getTime(),90*86400_000);
    rejectProvider=false;await requestSponsorAgreementDelivery(request(staff.cookie),{action:'retry',operationId:crypto.randomUUID(),deliveryId:delivery.id});await deliverSponsorAgreementDelivery(delivery.id);
    assert.equal(mail.length,2);assert.equal(mail[0].key,mail[1].key);assert.deepEqual(mail[0].body,mail[1].body);
    assert.match(mail[1].body.html,/Overeenkomst bekijken en ondertekenen/);assert.match(mail[1].body.text,/Inloggen in het portaal is niet nodig/);
+   assert.ok(mail[1].body.text.includes(prepared.expires_at.toLocaleString('nl-NL',{timeZone:'Europe/Amsterdam',dateStyle:'long',timeStyle:'short'})));
    token=/\/sponsorovereenkomst\/ondertekenen#code=([a-f0-9-]{36}\.[a-f0-9]{64})/.exec(mail[1].body.text)?.[1]||'';assert.ok(token);assert.equal(prepared.token_hash,hash(token));assert.ok(!JSON.stringify(prepared).includes(token));
    const [guest]=await sql`select count(*)::int as n from auth_user where lower(email)=${recipient}`;assert.equal(guest.n,0);
   });
@@ -57,7 +59,14 @@ test('a mailed agreement can be signed without an account, with bounded recipien
    const exchanged=await call('context',{token});assert.equal(exchanged.status,200);const context=await exchanged.json();assert.equal(context.number,(await sql`select data->>'number' as n from cms_sponsor_records where id=${delivery.agreementId}`)[0].n);assert.match(context.html,/Fictieve directe sponsor/);assert.equal(context.canSign,true);
    cookie=authCookies(exchanged);const set=exchanged.headers.getSetCookie();assert.equal(set.length,1);assert.match(set[0],/^duindorp-sponsor-signing=/);assert.match(set[0],/Path=\/api\/sponsorship\/signing/);assert.match(set[0],/HttpOnly/);assert.match(set[0],/SameSite=Strict/);assert.doesNotMatch(set[0],/supabase|sb-/i);
    await assert.rejects(workspaceRead(request(cookie)),(error:any)=>error.status===401);
-   const now=Date.now;try{Date.now=()=>now()+8*86400_000;assert.equal((await GET(request(cookie,'/api/sponsorship/signing'))).status,410);}finally{Date.now=now;}
+   const now=Date.now,expiry=Date.parse(context.expiresAt);
+   try{
+    Date.now=()=>expiry-1;
+    assert.equal((await call('context',{token})).status,200);
+    Date.now=()=>expiry;
+    assert.equal((await call('context',{token})).status,410);
+    assert.equal((await GET(request(cookie,'/api/sponsorship/signing'))).status,410);
+   }finally{Date.now=now;}
    const foreign=new Request(new URL('/api/sponsorship/signing',base),{method:'POST',headers:{cookie,origin:'https://unrelated.example','Content-Type':'application/json'},body:JSON.stringify({action:'code'})});assert.equal((await POST(foreign)).status,403);
    const pdf=await GET(request(cookie,'/api/sponsorship/signing?pdf=1'));assert.equal(pdf.status,200);assert.equal(Buffer.from(await pdf.arrayBuffer()).subarray(0,5).toString(),'%PDF-');assert.equal(pdf.headers.get('Cache-Control'),'private, no-store');
   });
