@@ -31,3 +31,18 @@ applicatieversie deze status kunnen lezen. Oudere versies zonder die ondersteuni
 zijn geen geschikte rollbackkandidaat. Zet ingetrokken bronnen niet terug op
 `sent` om een oudere applicatie passend te maken; herstel de applicatie vooruit of
 gebruik een compatibele release met behoud van de intrekkingen en historie.
+
+## Ondertekenlinks
+
+Een sponsor krijgt 90 dagen vanaf de aanmaak van de persoonlijke link. De e-mail
+vermeldt de vervaldatum in Nederlandse tijd. Een technische verzendpoging gebruikt
+dezelfde link en eindtijd. De e-mailcode blijft tien minuten geldig. In het
+overeenkomstenoverzicht, het dossier en het portaal betekent geel dat de sponsor
+nog moet tekenen en blauw dat de sponsorcommissie aan de beurt is.
+
+Migratie 0038 verlengt bestaande links van geaccepteerde verzendingen eenmalig
+tot dezelfde grens van 90 dagen vanaf aanmaak, ook als de oude vervaldatum al is
+verstreken. Alleen open overeenkomsten zonder handtekeningen komen in aanmerking.
+Ingetrokken en gebruikte links blijven ongemoeid. De migratie verandert uitsluitend
+de vervaldatum en verstuurt geen mail. Eerdere mails blijven de oude datum tonen.
+Een teruggedraaide applicatie leest de aangepaste vervaldatums uit de database.

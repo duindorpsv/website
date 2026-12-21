@@ -267,6 +267,13 @@
       "when": 1796719115018,
       "tag": "0037_sponsor_weekly_overview",
       "breakpoints": true
+    },
+    {
+      "idx": 38,
+      "version": "7",
+      "when": 1797858408959,
+      "tag": "0038_sponsor_signing_90_days",
+      "breakpoints": true
     }
   ]
 }
