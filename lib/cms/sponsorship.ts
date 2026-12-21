@@ -2,8 +2,9 @@ import {documentHeadingCss} from './document-typography';
 import { domainUid, domainMutation } from './domain-commands';
 import {reserveInvoiceNumbers} from './invoice-numbering';
 import {getSponsorContractYear,getSponsorRenewalContractYear} from './sponsor-contract-year';
+import {sponsorWeeklyActionReminderTemplateSchema} from './sponsor-weekly-template';
 import type { CmsState, CmsMember } from './types';
-import type { Sponsor, SponsorSigningParty, SponsorSigningChallenge, SponsorBusinessDetails, SponsorBusinessChangeRequest, SponsorContractTemplate, SponsorActivity, SponsorAgreement, SponsorContactRole, SponsorInvoice, SponsorItem, SponsorLine, SponsorMembership, SponsorPackage, SponsorProfile, SponsorProposal, SponsorProposalSnapshot, SponsorReminder, SponsorTask, SponsorTotals, SponsorshipState } from './sponsorship-types';
+import type { Sponsor, SponsorSignature, SponsorSigningParty, SponsorSigningChallenge, SponsorBusinessDetails, SponsorBusinessChangeRequest, SponsorContractTemplate, SponsorActivity, SponsorAgreement, SponsorContactRole, SponsorInvoice, SponsorItem, SponsorLine, SponsorMembership, SponsorPackage, SponsorProfile, SponsorProposal, SponsorProposalSnapshot, SponsorReminder, SponsorTask, SponsorTotals, SponsorshipState } from './sponsorship-types';
 import { DEFAULT_SPONSOR_PROPOSAL_TERMS, canonicalSponsorBusinessDetails, getSponsorBusinessDetails, getSponsorBusinessReadiness, createDefaultSponsorContractTemplate, validateSponsorContractTemplate, renderSponsorContractTemplate, getSponsorContractVariables, sponsorBusinessIdentity } from './sponsor-contracts';
 export { getSponsorBusinessDetails, getSponsorBusinessReadiness, createDefaultSponsorContractTemplate, SPONSOR_CONTRACT_SHORTCODES, validateSponsorContractTemplate, renderSponsorContractTemplate, getSponsorContractVariables } from './sponsor-contracts';
 const uid = domainUid;
@@ -123,6 +124,20 @@ export function getSponsorStaffAccounts(state: CmsState, actorId: string) {
     return state.members.filter(member => canManageSponsorship(state, member.id)).map(({ id, name, active }) => ({ id, name, active }));
 }
 function _removeSponsorMembership(state: CmsState, actorId: string, id: string) { ensure(canManageSponsorship(state, actorId) || canManageUsers(state, actorId), 'Je hebt gebruikers- of sponsorbeheerrechten nodig.'); const data = ensureSponsorship(state); data.memberships = data.memberships.filter(m => m.id !== id); }
+/** Remove a relationship from active work; sealed documents remain in the server archive. */
+function _deleteSponsor(state:CmsState,actorId:string,sponsorId:string){
+ requireManager(state,actorId);const data=ensureSponsorship(state),sponsor=clone(getSponsor(data,sponsorId));
+ const referenceIds=new Set([...data.proposals,...data.agreements].filter(row=>row.sponsorId===sponsorId).map(row=>row.id));
+ data.sponsors=data.sponsors.filter(row=>row.id!==sponsorId);
+ for(const kind of ['memberships','proposals','agreements','invoices','tasks','activities','profileRequests','businessChangeRequests','signingChallenges','agreementDeliveries','conceptDeliveries'] as const){
+  const rows=data[kind];if(rows)(data[kind] as {sponsorId:string}[])=rows.filter(row=>row.sponsorId!==sponsorId);
+ }
+ if(data.documentMails)data.documentMails=data.documentMails.filter(row=>!referenceIds.has(row.referenceId));
+ for(const event of data.events)event.registrations=event.registrations.filter(row=>row.sponsorId!==sponsorId);
+ for(const profile of state.directory?.profiles||[])profile.sponsorIds=profile.sponsorIds.filter(id=>id!==sponsorId);
+ for(const invite of state.directory?.invitations||[])if(invite.sponsorId===sponsorId&&invite.status==='pending')invite.status='revoked';
+ return sponsor;
+}
 function _saveSponsorItem(state:CmsState,actorId:string,value:SponsorItem){requireManager(state,actorId);ensure(value.name.trim(),'Geef het sponsoritem een naam.');ensure(Number.isInteger(value.capacity)&&value.capacity>=0,'Gebruik een geldig aantal beschikbare plekken.');calculateSponsorTotals([{id:'check',itemId:value.id,name:value.name,description:'',quantity:1,unitPriceCents:value.priceCents,taxRate:value.taxRate,...(value.setupCostCents!==undefined?{setupCostCents:value.setupCostCents}:{})}]);const data=ensureSponsorship(state);if(value.capacity>0&&data.items.some(i=>i.id===value.id)){const committed=sponsorItemAvailability(state,value.id,today(),'9999-12-31').reserved;ensure(value.capacity>=committed,'Het aantal plekken is lager dan de bestaande reserveringen en overeenkomsten.');}assign(data.items,value);return value;}
 function _saveSponsorPackage(state: CmsState, actorId: string, value: SponsorPackage) { requireManager(state, actorId); const data = ensureSponsorship(state); ensure(value.name.trim() && value.itemIds.length, 'Kies een naam en minimaal één sponsoritem.'); ensure(value.itemIds.every(id => data.items.some(i => i.id === id && i.active)), 'Een geselecteerd sponsoritem is niet beschikbaar.'); ensure(new Set(value.itemIds).size === value.itemIds.length, 'Een item staat dubbel in het pakket.'); calculateSponsorTotals([{ id: 'check', itemId: '', name: value.name, description: '', quantity: 1, unitPriceCents: value.priceCents, taxRate: value.taxRate }]); assign(data.packages, value); return value; }
 const defaultTerms = 'De club levert de opgenomen sponsoruitingen binnen de afgesproken looptijd. Materiaal wordt vooraf door de sponsor aangeleverd en goedgekeurd. Verlengen gebeurt uitsluitend volgens de schriftelijke afspraken.';
@@ -137,6 +152,7 @@ function _saveSponsorProposal(state:CmsState,actorId:string,value:SponsorProposa
  ensure(!old?.deletedAt&&!value.deletedAt,'Dit concept is verwijderd. Maak een nieuw concept.');
  ensure(!old||old.sponsorId===value.sponsorId,'De sponsor van een bestaand concept kan niet worden gewijzigd.');
  ensure(!data.agreements.some(row=>row.proposalId===value.id),'Voor dit concept bestaat al een vastgelegde overeenkomst.');
+ for(const field of ['sourceProposalId','sourceAgreementId','revisionNumber','supersededByProposalId','withdrawnAt'] as const)ensure(value[field]===old?.[field],'De herkomst van een documentversie kan niet worden gewijzigd. Maak een herziening via het potloodicoon.');
  ensure(value.documentKind===undefined||value.documentKind==='proposal'||value.documentKind==='agreement','Kies een geldig documenttype.');
  ensure(value.status==='draft'&&!value.snapshot,'Bewaar alleen een concept via deze actie.');validateProposal(data,value);
  const next={...clone(value),createdAt:old?.createdAt||value.createdAt||stamp(),updatedAt:stamp()};assign(data.proposals,next);return clone(next);
@@ -146,7 +162,64 @@ function _deleteSponsorDraft(state:CmsState,actorId:string,id:string){
  ensure(proposal&&proposal.status==='draft'&&!proposal.deletedAt,'Kies een bewerkbaar concept om te verwijderen.');
  ensure(!data.agreements.some(row=>row.proposalId===id),'Een vastgelegde overeenkomst kan niet via een concept worden verwijderd.');
  proposal.deletedAt=stamp();proposal.updatedAt=proposal.deletedAt;
+ // A discarded revision must not strand its retired source. Clear only its
+ // own current pointer; the deleted draft and any sent concept PDFs stay put.
+ const sourceProposal=data.proposals.find(row=>row.id===proposal.sourceProposalId&&row.sponsorId===proposal.sponsorId&&row.status==='withdrawn'&&row.supersededByProposalId===id);
+ if(sourceProposal){delete sourceProposal.supersededByProposalId;sourceProposal.updatedAt=proposal.deletedAt;}
+ const sourceAgreement=data.agreements.find(row=>row.id===proposal.sourceAgreementId&&row.sponsorId===proposal.sponsorId&&row.status==='cancelled'&&row.supersededByProposalId===id);
+ if(sourceAgreement)delete sourceAgreement.supersededByProposalId;
  activity(data,actorId,proposal.sponsorId,'proposal',proposal.documentKind==='agreement'?'Conceptovereenkomst verwijderd':'Conceptvoorstel verwijderd',`${proposal.name} · eerdere verzendversies blijven bewaard.`,true);return clone(proposal);
+}
+
+/** A sent document is withdrawn, never rewritten. Its detached successor can be edited. */
+function revisionDraft(data:SponsorshipState,actorId:string,source:SponsorProposal|SponsorAgreement,snapshot:SponsorProposalSnapshot,agreement?:SponsorAgreement):SponsorProposal{
+ ensure(!source.supersededByProposalId,'Voor dit document is al een herziening gemaakt. Open het bestaande herzieningsconcept.');
+ const original=agreement?data.proposals.find(row=>row.id===agreement.proposalId):source as SponsorProposal,time=stamp();
+ const previousVersions=data.proposals.filter(row=>agreement?row.sourceAgreementId===agreement.id:row.sourceProposalId===original?.id&&!row.sourceAgreementId).map(row=>row.revisionNumber||1);
+ const draft:SponsorProposal={id:uid('sp-proposal'),sponsorId:source.sponsorId,documentKind:agreement?'agreement':original?.documentKind||'proposal',templateId:snapshot.contract?.templateId||original?.templateId,
+  name:snapshot.name,packageId:original?.packageId||'',season:snapshot.season,startDate:snapshot.startDate,endDate:snapshot.endDate,paymentTerms:snapshot.paymentTerms,terms:snapshot.terms,
+  lines:clone(snapshot.lines),discountCents:snapshot.discountCents,...(snapshot.packageDiscountCents!==undefined?{packageDiscountCents:snapshot.packageDiscountCents}:{}),...(snapshot.packageSurchargeCents!==undefined?{packageSurchargeCents:snapshot.packageSurchargeCents}:{}),
+  sourceProposalId:original?.id,...(agreement?{sourceAgreementId:agreement.id}:{}),revisionNumber:Math.max(agreement?.version||original?.revisionNumber||1,...previousVersions)+1,status:'draft',reservedUntil:'',createdAt:time,updatedAt:time};
+ source.supersededByProposalId=draft.id;data.proposals.unshift(draft);
+ activity(data,actorId,draft.sponsorId,agreement?'agreement':'proposal','Herzieningsconcept aangemaakt',`${agreement?.number||snapshot.name} · versie ${draft.revisionNumber} · de eerdere versie is ingetrokken.`,true);
+ return clone(draft);
+}
+function assertUnsignedAgreement(data:SponsorshipState,agreement:SponsorAgreement|undefined):asserts agreement is SponsorAgreement{
+ ensure(agreement&&['awaiting-signature','cancelled'].includes(agreement.status)&&!agreement.signatures.length&&!agreement.signedAt,'Een overeenkomst met een handtekening kan niet worden aangepast of ingetrokken.');
+ ensure(!data.invoices.some(row=>row.agreementId===agreement.id)&&!data.tasks.some(row=>row.agreementId===agreement.id),'Een overeenkomst met facturen of uitvoeringsafspraken kan niet worden ingetrokken.');
+ sponsorSnapshotBytes(agreement);
+}
+function _cancelSponsorAgreement(state:CmsState,actorId:string,id:string){
+ requireManager(state,actorId);const data=ensureSponsorship(state),agreement=data.agreements.find(row=>row.id===id);assertUnsignedAgreement(data,agreement);
+ ensure(agreement.status==='awaiting-signature','Deze overeenkomst is al ingetrokken.');
+ ensure(!agreement.supersededByProposalId,'Voor deze overeenkomst is al een herziening gemaakt.');
+ agreement.status='cancelled';agreement.cancelledAt=stamp();for(const challenge of data.signingChallenges||[])if(challenge.agreementId===id&&challenge.status==='pending')challenge.status='revoked';
+ activity(data,actorId,agreement.sponsorId,'agreement','Overeenkomst ingetrokken',`${agreement.number} · de eerdere ondertekenlink is niet meer geldig.`,true);
+ return clone(agreement);
+}
+function _reviseSponsorAgreement(state:CmsState,actorId:string,id:string){
+ requireManager(state,actorId);const data=ensureSponsorship(state),agreement=data.agreements.find(row=>row.id===id);assertUnsignedAgreement(data,agreement);
+ ensure(!agreement.supersededByProposalId,'Voor deze overeenkomst is al een herziening gemaakt. Open het bestaande herzieningsconcept.');
+ if(agreement.status!=='cancelled')_cancelSponsorAgreement(state,actorId,id);return revisionDraft(data,actorId,agreement,agreement.snapshot,agreement);
+}
+function _withdrawSponsorProposal(state:CmsState,actorId:string,id:string){
+ requireManager(state,actorId);const data=ensureSponsorship(state),proposal=data.proposals.find(row=>row.id===id);
+ ensure(proposal&&!proposal.deletedAt&&['sent','accepted'].includes(proposal.status)&&proposal.snapshot,'Kies een verstuurd voorstel om in te trekken.');
+ ensure(!proposal.supersededByProposalId,'Voor dit voorstel is al een herziening gemaakt.');
+ ensure(!data.agreements.some(row=>row.proposalId===id),'Trek de vastgelegde overeenkomst in via Overeenkomsten.');
+ proposal.status='withdrawn';proposal.withdrawnAt=stamp();proposal.updatedAt=proposal.withdrawnAt;proposal.reservedUntil='';
+ activity(data,actorId,proposal.sponsorId,'proposal','Voorstel ingetrokken',`${proposal.snapshot.name} · de reservering is vrijgegeven en het voorstel kan niet meer worden geaccepteerd.`,true);
+ return clone(proposal);
+}
+function _reviseSponsorProposal(state:CmsState,actorId:string,id:string){
+ requireManager(state,actorId);const data=ensureSponsorship(state),proposal=data.proposals.find(row=>row.id===id);
+ ensure(proposal&&!proposal.deletedAt,'Dit voorstel bestaat niet meer.');
+ // Older formal sends leave their source proposal converted. Route its pencil
+ // to the actual unsigned agreement, using the same atomic safeguards.
+ if(proposal.status==='converted'){const agreement=data.agreements.find(row=>row.proposalId===id&&row.status!=='cancelled')||data.agreements.find(row=>row.proposalId===id);ensure(agreement,'De vastgelegde overeenkomst ontbreekt.');return _reviseSponsorAgreement(state,actorId,agreement.id);}
+ ensure(proposal.snapshot,'Dit voorstel heeft nog geen vastgelegde verzendversie.');
+ ensure(['sent','accepted','withdrawn'].includes(proposal.status)&&!data.agreements.some(row=>row.proposalId===id),'Kies een verstuurd of ingetrokken voorstel zonder vastgelegde overeenkomst.');
+ if(proposal.status!=='withdrawn')_withdrawSponsorProposal(state,actorId,id);return revisionDraft(data,actorId,proposal,proposal.snapshot);
 }
 
 type SponsorReservation={startDate:string;endDate:string;quantity:number};
@@ -185,14 +258,14 @@ export function getSponsorAgreementDraftSource(state:CmsState,actorId:string,pro
   validateProposal(data,{...proposal,...captured,packageDiscountCents:captured.packageDiscountCents,packageSurchargeCents:captured.packageSurchargeCents});
   snapshot=clone(captured);
  }
- return {proposalId:proposal.id,sponsorId:proposal.sponsorId,version:1,snapshot,documentHash:sha256(JSON.stringify(snapshot))};
+ return {proposalId:proposal.id,sponsorId:proposal.sponsorId,version:proposal.revisionNumber||1,snapshot,documentHash:sha256(JSON.stringify(snapshot))};
 }
 function nextAgreementNumber(data:SponsorshipState){const calendarYear=new Date().getFullYear(),prefix=`DSV-${calendarYear}-`,next=Math.max(0,...data.agreements.filter(row=>row.number.startsWith(prefix)).map(row=>Number(row.number.slice(prefix.length))).filter(Number.isSafeInteger))+1;return `${prefix}${String(next).padStart(3,'0')}`;}
 /** Formal creation is delayed until the send transaction; drafts can bypass concept delivery. */
 function _createSponsorAgreementFromDraft(state:CmsState,actorId:string,proposalId:string,expectedHash?:string){
  const source=getSponsorAgreementDraftSource(state,actorId,proposalId);ensure(!expectedHash||source.documentHash===expectedHash,'Het document is gewijzigd. Bekijk eerst de nieuwste versie.');
  const data=ensureSponsorship(state),proposal=data.proposals.find(row=>row.id===proposalId)!;
- const agreement:SponsorAgreement={id:uid('sp-agreement'),signingMode:'dual-email-otp',sponsorId:source.sponsorId,proposalId,number:nextAgreementNumber(data),version:source.version,status:'awaiting-signature',snapshot:clone(source.snapshot),documentHash:source.documentHash,snapshotBytes:JSON.stringify(source.snapshot),hashFormat:'json-utf8-v1',signatures:[],createdAt:stamp(),signedAt:''};
+ const agreement:SponsorAgreement={...(proposal.sourceProposalId?{sourceProposalId:proposal.sourceProposalId}:{}),...(proposal.sourceAgreementId?{sourceAgreementId:proposal.sourceAgreementId}:{}),id:uid('sp-agreement'),signingMode:'dual-email-otp',sponsorId:source.sponsorId,proposalId,number:nextAgreementNumber(data),version:source.version,status:'awaiting-signature',snapshot:clone(source.snapshot),documentHash:source.documentHash,snapshotBytes:JSON.stringify(source.snapshot),hashFormat:'json-utf8-v1',signatures:[],createdAt:stamp(),signedAt:''};
  data.agreements.unshift(agreement);proposal.snapshot=clone(source.snapshot);proposal.status='converted';proposal.updatedAt=stamp();proposal.reservedUntil='';getSponsor(data,proposal.sponsorId).stage='proposal';
  activity(data,actorId,proposal.sponsorId,'agreement','Overeenkomst klaar voor ondertekening',`${agreement.number} · versie ${agreement.version}`);return agreement;
 }
@@ -212,6 +285,7 @@ else {
     requireManager(state, actorId);
     ensure(agreement.status === 'awaiting-club-signature' && agreement.signatures.some(row => row.party === 'sponsor'), 'Laat de sponsor eerst ondertekenen.');
     ensure(!agreement.signatures.some(row => row.party === 'sponsor' && row.userId === actorId), 'De sponsor en de club moeten met afzonderlijke accounts ondertekenen.');
+    ensure(!agreement.signatures.some(row => row.party === 'sponsor' && row.userId.startsWith('sponsor-email-link:') && row.email?.toLowerCase() === user.email.trim().toLowerCase()), 'De sponsor en de club moeten met afzonderlijke e-mailadressen ondertekenen.');
 } sponsorSnapshotBytes(agreement); return user; }
 function _requestSponsorSigningCode(state: CmsState, actorId: string, id: string, party: SponsorSigningParty) { ensure(party === 'sponsor' || party === 'club', 'Kies een geldige ondertekenpartij.'); const data = ensureSponsorship(state), agreement = data.agreements.find(a => a.id === id); ensure(agreement, 'Overeenkomst niet gevonden.'); const user = signatureAccess(state, actorId, agreement, party), email = user.email.trim().toLowerCase(), at = stamp(); const challenge: SponsorSigningChallenge = { id: uid('sp-otp'), agreementId: id, sponsorId: agreement.sponsorId, userId: actorId, party, email, emailHint: email.slice(0, 2) + '***@' + email.split('@')[1], documentHash: agreement.documentHash, createdAt: at, expiresAt: new Date(Date.now() + 600000).toISOString(), attempts: 0, status: 'pending', codeHash: '', consumedAt: '' }; for (const row of data.signingChallenges || [])
     if (row.userId === actorId && row.agreementId === id && row.party === party && row.status === 'pending')
@@ -307,7 +381,7 @@ const escape = (v: string) => v.replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '
 function documentShell(title: string, content: string) { return `<!doctype html><html lang="nl"><meta charset="utf-8"><title>${escape(title)}</title><style>${documentHeadingCss()}*{box-sizing:border-box}body{font:15px/1.6 Arial,sans-serif;color:#142538;max-width:820px;margin:40px auto;padding:24px;overflow-wrap:anywhere}header{border-bottom:5px solid #03438a;padding-bottom:20px}h1{color:#03438a;font-size:clamp(21px,5vw,30px)}h2{font-size:clamp(19px,4vw,24px)}table{border-collapse:collapse;width:100%;margin:25px 0}td,th{text-align:left;padding:10px;border-bottom:1px solid #dce3eb}td:not(:first-child){white-space:nowrap}th:not(:first-child){overflow-wrap:normal}@media(max-width:600px){td,th{font-size:13px;padding:9px 6px}}small,.note{color:#5c6f83}.demo{padding:12px;background:#fff3d3}footer{margin-top:36px;border-top:1px solid #ddd;padding-top:12px}pre{white-space:pre-wrap;font:inherit}@media print{body{margin:0;max-width:none}}</style><header><b>DUINDORP SV · ONZE CLUB. ONZE TROTS.</b><h1>${escape(title)}</h1></header>${content}<footer>Duindorp SV · ONZE WIJK. ONZE CLUB. ONZE TROTS.</footer></html>`; }
 function linesHtml(lines:SponsorLine[],discount:number,savedTotals?:SponsorTotals){const totals=savedTotals||calculateSponsorTotals(lines,discount),row=(label:string,amount:number)=>`<tr><td>${escape(label)}</td><td style="text-align:right">${money(amount)}</td></tr>`,setup=totals.setupCostCents||0,surcharge=totals.packageSurchargeCents||0,proposalDiscount=totals.proposalDiscountCents??totals.discountCents;return `<table><thead><tr><th>Omschrijving</th><th>Aantal</th><th>Bedrag excl. btw</th><th>Btw</th></tr></thead><tbody>${lines.map(line=>{const price=getSponsorLinePricing(line);return `<tr><td>${escape(line.name)}<br><small>${escape([line.description,line.addition,line.periodLabel,line.startDate&&line.endDate?`${line.startDate} t/m ${line.endDate}`:''].filter(Boolean).join(' · '))}</small>${price.lineDiscountCents?`<br><small>${escape(line.lineDiscountLabel||'Itemkorting')}: -${money(price.lineDiscountCents)}</small>`:''}${price.setupCostCents?`<br><small>Eenmalige opmaak: ${money(price.setupCostCents)}</small>`:''}</td><td>${line.quantity}</td><td>${money(price.grossCents)}</td><td>${line.taxRate==='exempt'?'Vrijgesteld':line.taxRate+'%'}</td></tr>`;}).join('')}</tbody></table><table><tbody>${row('Tegenprestaties',totals.subtotalCents-setup-surcharge)}${setup?row('Eenmalige opmaak',setup):''}${surcharge?row('Pakketmeerprijs',surcharge):''}${totals.itemDiscountCents?row('Itemkortingen',-totals.itemDiscountCents):''}${totals.packageDiscountCents?row('Pakketkorting',-totals.packageDiscountCents):''}${proposalDiscount?row('Extra voorstelkorting',-proposalDiscount):''}${row('Totaal exclusief btw',totals.netCents)}${totals.taxGroups.map(group=>row(group.taxRate==='exempt'?'Vrijgesteld van btw':`Btw ${group.taxRate}%`,group.taxCents)).join('')}${row('Totaal inclusief btw',totals.totalCents)}</tbody></table>`;}
 
-export function getSponsorAgreementHtml(state: CmsState, actorId: string, id: string) { const data = readSponsorship(state), a = data.agreements.find(v => v.id === id); ensure(a, 'Overeenkomst niet gevonden.'); requireAccess(state, actorId, a.sponsorId); const s = a.snapshot; return documentShell(`Sponsorovereenkomst ${a.number}`, `<h2>${escape(s.sponsorName)}</h2><p>${escape(s.sponsorAddress)}<br>${escape(s.sponsorEmail)}</p><p>${escape(s.name)} · ${escape(s.season)}<br>Looptijd: ${escape(s.startDate)} t/m ${escape(s.endDate)} · versie ${a.version}</p>${linesHtml(s.lines, s.discountCents, calculateSponsorProposalTotals(s))}<h2>${escape(s.contract?.title || 'Afspraken')}</h2><pre>${escape(s.contract?.body || s.terms)}</pre>${s.contract ? '' : `<p>${escape(s.paymentTerms)}</p>`}<h2>Ondertekenverslag</h2>${a.signatures.length ? a.signatures.map(v => `<p>${v.party === 'club' ? 'Namens Duindorp SV' : v.party === 'sponsor' ? 'Namens de sponsor' : 'Historische ondertekening'}: ${escape(v.name)} · ${escape(v.function)}<br>E-mail: ${escape(v.email || 'Niet vastgelegd in historische versie')}<br>Datum: ${escape(v.at)}<br>IP: ${escape(v.ipAddress)}<br>Verificatie: ${v.verification === 'email-otp' ? 'e-mailadres met een eenmalige code bevestigd' : 'historische demonstratiecode'}<br>Gebruikersreferentie: ${escape(v.userId)}<br>Uitdrukkelijke instemming: ja</p>`).join('') : '<p>Nog niet ondertekend.</p>'}<p class="note">Documentcontrole (SHA-256): ${escape(a.documentHash)}</p>`); }
+export function getSponsorAgreementHtml(state: CmsState, actorId: string, id: string) { const data = readSponsorship(state), a = data.agreements.find(v => v.id === id); ensure(a, 'Overeenkomst niet gevonden.'); requireAccess(state, actorId, a.sponsorId); const s = a.snapshot; return documentShell(`Sponsorovereenkomst ${a.number}`, `<h2>${escape(s.sponsorName)}</h2><p>${escape(s.sponsorAddress)}<br>${escape(s.sponsorEmail)}</p><p>${escape(s.name)} · ${escape(s.season)}<br>Looptijd: ${escape(s.startDate)} t/m ${escape(s.endDate)} · versie ${a.version}</p>${linesHtml(s.lines, s.discountCents, calculateSponsorProposalTotals(s))}<h2>${escape(s.contract?.title || 'Afspraken')}</h2><pre>${escape(s.contract?.body || s.terms)}</pre>${s.contract ? '' : `<p>${escape(s.paymentTerms)}</p>`}<h2>Ondertekenverslag</h2>${a.signatures.length ? a.signatures.map(v => `<p>${v.party === 'club' ? 'Namens Duindorp SV' : v.party === 'sponsor' ? 'Namens de sponsor' : 'Historische ondertekening'}: ${escape(v.name)} · ${escape(v.function)}<br>E-mail: ${escape(v.email || 'Niet vastgelegd in historische versie')}<br>Datum: ${escape(v.at)}<br>IP: ${escape(v.ipAddress)}<br>Verificatie: ${v.verification === 'email-otp' ? 'e-mailadres met een eenmalige code bevestigd' : 'historische demonstratiecode'}<br>${v.userId.startsWith('sponsor-email-link:')?'Externe ondertekenreferentie':'Gebruikersreferentie'}: ${escape(v.userId)}<br>Uitdrukkelijke instemming: ja</p>`).join('') : '<p>Nog niet ondertekend.</p>'}<p class="note">Documentcontrole (SHA-256): ${escape(a.documentHash)}</p>`); }
 export function getSponsorInvoiceHtml(state: CmsState, actorId: string, id: string) { const data = readSponsorship(state), i = data.invoices.find(v => v.id === id); ensure(i, 'Factuur niet gevonden.'); requireAccess(state, actorId, i.sponsorId, 'billing'); const a = data.agreements.find(v => v.id === i.agreementId); ensure(a, 'Overeenkomst niet gevonden.'); return documentShell(`Factuur ${i.number}`, `<h2>${escape(a.snapshot.sponsorName)}</h2><p>${escape(a.snapshot.sponsorAddress)}</p><p>Factuurdatum: ${escape(i.issueDate)}<br>Vervaldatum: ${escape(i.dueDate)}<br>Status: ${i.status === 'paid' ? 'Betaald' : i.status === 'open' ? 'Openstaand' : 'Geannuleerd'}</p>${i.installment ? `<p>Termijn ${i.installment.index} van ${i.installment.count}</p>` : ''}${linesHtml(i.lines, i.discountCents, getSponsorInvoiceTotals(i))}<p>${escape(a.snapshot.paymentTerms)}</p>`); }
 function _logSponsorReminder(state: CmsState, actorId: string, reminderId: string) { requireManager(state, actorId); const reminder = getSponsorReminders(state).find(r => r.id === reminderId); ensure(reminder, 'Deze herinnering is niet meer actueel.'); activity(ensureSponsorship(state), actorId, reminder.sponsorId, 'reminder', 'Herinnering aangevraagd', `${reminder.title} · verzending wordt door de achtergrondtaak verwerkt.`); }
 export function submitSponsorEnquiry(state: CmsState, input: {
@@ -361,13 +435,44 @@ export function appendVerifiedSponsorSignature(state: CmsState, actorId: string,
 }
 else
     finishSponsorAgreement(data, agreement, actorId, at); return agreement; }
+
+/** Server-only transition after consuming the OTP bound to this document and email link.
+ * The external reference identifies the proof; it never represents an application account. */
+export function appendVerifiedSponsorEmailLinkSignature(agreement: SponsorAgreement, input: {name: string; function: string; consent: boolean}, proof: {
+    id: string; linkId: string; challengeId: string; email: string; documentHash: string; verifiedAt: string; ipAddress: string; at: string;
+}): SponsorSignature {
+    ensure(agreement.status === 'awaiting-signature' && agreement.signatures.length === 0, 'Deze overeenkomst kan niet meer door de sponsor worden ondertekend.');
+    sponsorSnapshotBytes(agreement);
+    ensure(proof.documentHash === agreement.documentHash, 'De e-mailverificatie hoort bij een andere documentversie.');
+    const name = input.name.trim(), role = input.function.trim();
+    ensure(input.consent === true && name.length > 0 && name.length <= 200 && role.length > 0 && role.length <= 200, 'Bevestig je bevoegdheid en vul je naam en functie in.');
+    ensure(proof.id.trim() && proof.challengeId.trim() && /^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(proof.linkId)
+        && emailValid(proof.email) && proof.email === proof.email.trim().toLowerCase()
+        && Number.isFinite(Date.parse(proof.verifiedAt)) && Number.isFinite(Date.parse(proof.at)) && Date.parse(proof.verifiedAt) <= Date.parse(proof.at), 'De e-mailverificatie is niet meer geldig.');
+    const signature: SponsorSignature = {id: proof.id, userId: 'sponsor-email-link:' + proof.linkId, name, function: role, at: proof.at, ipAddress: proof.ipAddress,
+        verification: 'email-otp', documentHash: agreement.documentHash, consent: true, demo: false, party: 'sponsor', email: proof.email, verifiedAt: proof.verifiedAt, challengeId: proof.challengeId};
+    agreement.signingMode = 'dual-email-otp';
+    agreement.signatures.push(signature);
+    agreement.status = 'awaiting-club-signature';
+    return signature;
+}
 function _recordSponsorManualPayment(state: CmsState, actorId: string, id: string, reference: string) { requireManager(state, actorId); const data = ensureSponsorship(state), invoice = data.invoices.find(i => i.id === id); ensure(invoice && invoice.status === 'open', 'Deze factuur staat niet meer open.'); ensure(reference.trim(), 'Vul een betalingskenmerk of toelichting in.'); invoice.status = 'paid'; invoice.paidAt = stamp(); invoice.paymentMethod = 'manual'; activity(data, actorId, invoice.sponsorId, 'invoice', 'Ontvangen betaling geregistreerd', invoice.number + ' · ' + reference.trim()); return invoice; }
-function _saveSponsorSettings(state: CmsState, actorId: string, value: SponsorshipState['settings']) { requireManager(state, actorId); ensure(emailValid(value.committeeEmail), 'Vul een geldig commissieadres in.'); ensure(value.reminderDays.every(n => Number.isInteger(n) && n >= 0 && n <= 365), 'Controleer de herinneringstermijnen.'); if(value.contractClubDetails){for(const field of ['legalName','address','companyNumber','representative','representativeFunction','email'] as const){const text=value.contractClubDetails[field];ensure(text===undefined||typeof text==='string'&&text.length<=500,'Controleer de verenigingsgegevens.');}ensure(!value.contractClubDetails.email||emailValid(value.contractClubDetails.email),'Vul een geldig verenigingsadres in.');}const data=ensureSponsorship(state),{invoiceNumbering:_numbering,...settings}=clone(value);data.settings = { ...settings, ...(data.settings.invoiceNumbering?{invoiceNumbering:clone(data.settings.invoiceNumbering)}:{}), mollieEnabled: false }; }
+function _saveSponsorSettings(state: CmsState, actorId: string, value: SponsorshipState['settings']) {
+ requireManager(state, actorId);
+ ensure(emailValid(value.committeeEmail), 'Vul een geldig commissieadres in.');
+ ensure(value.reminderDays.every(n => Number.isInteger(n) && n >= 0 && n <= 365), 'Controleer de herinneringstermijnen.');
+ if(value.weeklyActionReminderTemplate!==undefined)ensure(sponsorWeeklyActionReminderTemplateSchema.safeParse(value.weeklyActionReminderTemplate).success,'Controleer het e-mailtemplate voor de wekelijkse actieherinnering.');
+ if(value.contractClubDetails){for(const field of ['legalName','address','companyNumber','representative','representativeFunction','email'] as const){const text=value.contractClubDetails[field];ensure(text===undefined||typeof text==='string'&&text.length<=500,'Controleer de verenigingsgegevens.');}ensure(!value.contractClubDetails.email||emailValid(value.contractClubDetails.email),'Vul een geldig verenigingsadres in.');}
+ const data=ensureSponsorship(state),{invoiceNumbering:_numbering,...settings}=clone(value);
+ const weeklyActionReminderTemplate=value.weeklyActionReminderTemplate??data.settings.weeklyActionReminderTemplate;
+ data.settings={...settings,...(weeklyActionReminderTemplate?{weeklyActionReminderTemplate:clone(weeklyActionReminderTemplate)}:{}),...(data.settings.invoiceNumbering?{invoiceNumbering:clone(data.settings.invoiceNumbering)}:{}),mollieEnabled:false};
+}
 function _saveSponsorEvent(state: CmsState, actorId: string, value: SponsorshipState['events'][number]) { requireManager(state, actorId); ensure(value.title.trim() && Number.isFinite(Date.parse(value.date)) && Number.isInteger(value.capacity) && value.capacity >= 0, 'Controleer titel, datum en capaciteit.'); const data = ensureSponsorship(state), old = data.events.find(e => e.id === value.id); ensure(!value.capacity || !old || old.registrations.reduce((n, r) => n + r.guests, 0) <= value.capacity, 'Er zijn al meer inschrijvingen dan plaatsen.'); const next = { ...clone(value), registrations: old?.registrations || [] }; if (old)
     Object.assign(old, next);
 else
     data.events.push(next); return next; }
 export const saveSponsor = (...args: Parameters<typeof _saveSponsor>): ReturnType<typeof _saveSponsor> => domainMutation('saveSponsor', args, () => _saveSponsor(...args));
+export const deleteSponsor = (...args: Parameters<typeof _deleteSponsor>): ReturnType<typeof _deleteSponsor> => domainMutation('deleteSponsor', args, () => _deleteSponsor(...args));
 export const saveSponsorBusinessDetails = (...args: Parameters<typeof _saveSponsorBusinessDetails>): ReturnType<typeof _saveSponsorBusinessDetails> => domainMutation('saveSponsorBusinessDetails', args, () => _saveSponsorBusinessDetails(...args));
 export const requestSponsorBusinessChange = (...args: Parameters<typeof _requestSponsorBusinessChange>): ReturnType<typeof _requestSponsorBusinessChange> => domainMutation('requestSponsorBusinessChange', args, () => _requestSponsorBusinessChange(...args));
 export const reviewSponsorBusinessChange = (...args: Parameters<typeof _reviewSponsorBusinessChange>): ReturnType<typeof _reviewSponsorBusinessChange> => domainMutation('reviewSponsorBusinessChange', args, () => _reviewSponsorBusinessChange(...args));
@@ -379,6 +484,10 @@ export const saveSponsorItem = (...args: Parameters<typeof _saveSponsorItem>): R
 export const saveSponsorPackage = (...args: Parameters<typeof _saveSponsorPackage>): ReturnType<typeof _saveSponsorPackage> => domainMutation('saveSponsorPackage', args, () => _saveSponsorPackage(...args));
 export const createSponsorProposal = (...args: Parameters<typeof _createSponsorProposal>): ReturnType<typeof _createSponsorProposal> => domainMutation('createSponsorProposal', args, () => _createSponsorProposal(...args));
 export const deleteSponsorDraft=(...args:Parameters<typeof _deleteSponsorDraft>):ReturnType<typeof _deleteSponsorDraft>=>domainMutation('deleteSponsorDraft',args,()=>_deleteSponsorDraft(...args));
+export const reviseSponsorProposal=(...args:Parameters<typeof _reviseSponsorProposal>):ReturnType<typeof _reviseSponsorProposal>=>domainMutation('reviseSponsorProposal',args,()=>_reviseSponsorProposal(...args));
+export const reviseSponsorAgreement=(...args:Parameters<typeof _reviseSponsorAgreement>):ReturnType<typeof _reviseSponsorAgreement>=>domainMutation('reviseSponsorAgreement',args,()=>_reviseSponsorAgreement(...args));
+export const withdrawSponsorProposal=(...args:Parameters<typeof _withdrawSponsorProposal>):ReturnType<typeof _withdrawSponsorProposal>=>domainMutation('withdrawSponsorProposal',args,()=>_withdrawSponsorProposal(...args));
+export const cancelSponsorAgreement=(...args:Parameters<typeof _cancelSponsorAgreement>):ReturnType<typeof _cancelSponsorAgreement>=>domainMutation('cancelSponsorAgreement',args,()=>_cancelSponsorAgreement(...args));
 export const createSponsorAgreementFromDraft=(...args:Parameters<typeof _createSponsorAgreementFromDraft>):ReturnType<typeof _createSponsorAgreementFromDraft>=>domainMutation('createSponsorAgreementFromDraft',args,()=>_createSponsorAgreementFromDraft(...args));
 export const saveSponsorProposal = (...args: Parameters<typeof _saveSponsorProposal>): ReturnType<typeof _saveSponsorProposal> => domainMutation('saveSponsorProposal', args, () => _saveSponsorProposal(...args));
 export const sendSponsorProposal = (...args: Parameters<typeof _sendSponsorProposal>): ReturnType<typeof _sendSponsorProposal> => domainMutation('sendSponsorProposal', args, () => _sendSponsorProposal(...args));

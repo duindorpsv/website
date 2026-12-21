@@ -1,4 +1,5 @@
 import {createHash} from 'node:crypto';
+import {S3Client,GetObjectCommand} from '@aws-sdk/client-s3';
 import {readFile} from 'node:fs/promises';
 import {test,after} from 'node:test';
 import assert from 'node:assert/strict';
@@ -13,6 +14,7 @@ import {readSponsorConcepts,requestSponsorConcept,deliverSponsorConcept,sponsorC
 import {getSponsorBusinessDetails,createDefaultSponsorContractTemplate} from '../../lib/cms/sponsorship';
 import {getDonorEntries} from '../../lib/cms/donors';
 import {GET,POST} from '../../app/api/sponsorship/[...path]/route';
+import {resendWebhookFixture} from '../helpers/resend-webhook';
 import type {Sponsor} from '../../lib/cms/sponsorship-types';
 
 assertLocalSupabaseTests();const sql=sqlClient();after(closeDb);
@@ -27,6 +29,7 @@ async function fixture(role:string){
 const company=(id:string,ownerId:string):Sponsor=>({id,name:'Fictieve v72 BV',companyNumber:'12345678',vatNumber:'',address:'Teststraat 1',postalCode:'1234 AB',city:'Den Haag',email:'fictief@example.invalid',phone:'',website:'',description:'',logoUrl:'',ownerId,stage:'lead',notes:'',publicProfile:{name:'Fictief',description:'',website:'',logoUrl:''},publicEnabled:false,publicFrom:'',publicUntil:'',createdAt:new Date().toISOString(),updatedAt:new Date().toISOString(),demo:false});
 async function capturedSigningCode(since:number){const rows=(await readFile('.runtime/mail-sink.jsonl','utf8')).trim().split('\n').filter(Boolean).map(line=>JSON.parse(line)),mail=rows.reverse().find(row=>row.at>=since&&row.subject==='Je ondertekeningscode voor Duindorp SV');const code=mail?.text.match(/Je code: (\d{8})/)?.[1];assert.ok(code,'Real local signing-code mail must be present');return code;}
 test('agreement composer: pure previews, atomic conversion, immutable custom history, safe provider retry and current access',async t=>{
+ const webhookEvent=await resendWebhookFixture(t,sql);
  const staff=await fixture('sponsorcommissie'),admin=await fixture('admin'),signer=await fixture('sponsor'),other=await fixture('sponsor'),companies=[crypto.randomUUID(),crypto.randomUUID()];
  const read=(cookie=staff.cookie,mode='sponsorship',companyId='')=>workspaceRead(request(cookie,'/api/cms/sponsor-workspace?mode='+mode+'&companyId='+companyId),mode==='portal');
  async function command(name:string,args:unknown[],cookie=staff.cookie,portal=false,companyId=''){const state=await read(cookie,portal?'portal':'sponsorship',companyId);return workspaceCommands(request(cookie),{operationId:crypto.randomUUID(),mode:portal?'portal':'sponsorship',companyId,versions:state.versions,commands:[{name,args,offset:0}]},portal);}
@@ -70,22 +73,55 @@ test('agreement composer: pure previews, atomic conversion, immutable custom his
  try{await t.test('provider failure is honest; retry deduplicates the same archived PDF and provider key',async()=>{
   await assert.rejects(deliverSponsorAgreementDelivery(deliveryId),/niet geaccepteerd/);let history=await readSponsorAgreementComposer(request(staff.cookie,path({deliveryId})));assert.equal(history.deliveries[0].status,'failed');assert.equal(history.deliveries[0].providerId,undefined);
   const retry={action:'retry',operationId:crypto.randomUUID(),deliveryId};await requestSponsorAgreementDelivery(request(staff.cookie),retry);await requestSponsorAgreementDelivery(request(staff.cookie),retry);fail=false;await deliverSponsorAgreementDelivery(deliveryId);await deliverSponsorAgreementDelivery(deliveryId);
-  assert.equal(providerRequests.length,2);assert.equal(providerRequests[0].key,providerRequests[1].key);assert.deepEqual(providerRequests[0].body.attachments,providerRequests[1].body.attachments);assert.equal(hash(Buffer.from(providerRequests[1].body.attachments[0].content,'base64')),originalFileHash);assert.equal(providerRequests[1].body.text,message);assert.doesNotMatch(providerRequests[1].body.html,/Persoonlijk bekijken en ondertekenen/);assert.equal(providerRequests[1].body.to[0],process.env.TEST_MAIL_TO);
+  assert.equal(providerRequests.length,2);assert.equal(providerRequests[0].key,providerRequests[1].key);assert.deepEqual(providerRequests[0].body.attachments,providerRequests[1].body.attachments);assert.equal(hash(Buffer.from(providerRequests[1].body.attachments[0].content,'base64')),originalFileHash);assert.ok(providerRequests[1].body.text.startsWith(message+'\n\n'));assert.match(providerRequests[1].body.html,/Overeenkomst bekijken en ondertekenen/);assert.deepEqual(providerRequests[0].body,providerRequests[1].body);assert.equal(providerRequests[1].body.to[0],process.env.TEST_MAIL_TO);
   history=await readSponsorAgreementComposer(request(staff.cookie,path({deliveryId})));assert.equal(history.deliveries[0].status,'accepted');assert.ok(history.deliveries[0].providerId&&history.deliveries[0].acceptedAt);await assert.rejects(requestSponsorAgreementDelivery(request(staff.cookie),{...retry,operationId:crypto.randomUUID()}),/Alleen een mislukte/);
+  const [before]=await sql`select * from cms_sponsor_agreement_deliveries where id=${deliveryId}`;
+  await webhookEvent('email.clicked',history.deliveries[0].providerId!,'sponsor-agreement-delivery-'+deliveryId);
+  assert.equal((await readSponsorAgreementComposer(request(staff.cookie,path({deliveryId})))).deliveries[0].webhook?.status,'clicked');const view=await read();assert.equal(view.state.sponsorship!.agreementDeliveries!.find(row=>row.id===deliveryId)?.webhook?.status,'clicked');
+  assert.deepEqual((await sql`select * from cms_sponsor_agreement_deliveries where id=${deliveryId}`)[0],before);
  });}finally{globalThis.fetch=originalFetch;}
+ await t.test('lightweight status polling preserves receipts and webhook history without rendering a document',async()=>{
+  const poll=await readSponsorAgreementComposer(request(staff.cookie,path({deliveryId,statusOnly:'1'})));
+  assert.equal(poll.source,null);assert.equal(poll.html,'');assert.equal(poll.error,'');assert.deepEqual(poll.defaultAttachments,[]);
+  const row=poll.deliveries.find(row=>row.id===deliveryId)!;assert.equal(row.status,'accepted');assert.equal(row.webhook?.status,'clicked');assert.equal(row.message,message);
+  const context={params:Promise.resolve({path:['agreement-composer']})};
+  assert.equal((await GET(request('',path({deliveryId,statusOnly:'1'})),context)).status,401);
+  assert.equal((await GET(request(other.cookie,path({deliveryId,statusOnly:'1'})),context)).status,403);
+  assert.equal((await GET(request(staff.cookie,path({deliveryId:crypto.randomUUID(),statusOnly:'1'})),context)).status,404);
+  assert.equal((await GET(request(staff.cookie,path({agreementId,statusOnly:'1'})),context)).status,422);
+  assert.equal((await GET(request(staff.cookie,path({deliveryId,statusOnly:'invalid'})),context)).status,422);
+ });
  let resendId='',expiredDeliveryId='';
- await t.test('intentional resend preserves the formal document and records a separate custom message; linked signer alone gets a CTA',async()=>{
+ await t.test('intentional resend preserves the formal document and records a separate message and direct signing link',async()=>{
   await command('saveMembership',[{id:crypto.randomUUID(),sponsorId:winner.sponsorId,userId:signer.id,roles:['signer']}],admin.cookie);const current=await readSponsorAgreementComposer(request(staff.cookie,path({agreementId})));assert.ok(current.source);
   const created=await requestSponsorAgreementDelivery(request(staff.cookie),{action:'create',operationId:crypto.randomUUID(),target:{agreementId},expectedHash:current.source.documentHash,recipient:signer.email,subject:'Fictieve persoonlijke herverzending '+crypto.randomUUID(),message:'Tweede persoonlijk bericht'});resendId=created.id;assert.notEqual(resendId,deliveryId);await sql`update cms_jobs set run_at='2200-01-01' where payload->>'deliveryId'=${resendId}`;
   let captured:any;globalThis.fetch=async(input,init)=>{if(String(input).startsWith(process.env.TEST_MAIL_API_URL!)&&init?.method==='POST')captured=JSON.parse(String(init.body));return originalFetch(input,init);};try{await deliverSponsorAgreementDelivery(resendId);}finally{globalThis.fetch=originalFetch;}
-  assert.match(captured.text,/sponsorportaal/);assert.match(captured.html,/Persoonlijk bekijken en ondertekenen/);assert.equal((await counts()).agreements,1);const [record]=await sql`select snapshot_bytes from cms_sponsor_records where id=${agreementId}`;assert.equal(record.snapshot_bytes,originalSnapshot);const history=await readSponsorAgreementComposer(request(staff.cookie,path({deliveryId})));assert.equal(history.deliveries.length,2);assert.equal(history.deliveries.find(row=>row.id===deliveryId)!.message,message);
+  assert.match(captured.text,/sponsorovereenkomst\/ondertekenen#code=/);assert.match(captured.html,/Overeenkomst bekijken en ondertekenen/);assert.equal((await counts()).agreements,1);const [record]=await sql`select snapshot_bytes from cms_sponsor_records where id=${agreementId}`;assert.equal(record.snapshot_bytes,originalSnapshot);const history=await readSponsorAgreementComposer(request(staff.cookie,path({deliveryId})));assert.equal(history.deliveries.length,2);assert.equal(history.deliveries.find(row=>row.id===deliveryId)!.message,message);
  });
- await t.test('an empty personal message to a known but unlinked account is accepted with one PDF and grants no signing access',async()=>{
+ await t.test('an empty personal message offers the one document by email link without creating account access',async()=>{
   const current=await readSponsorAgreementComposer(request(staff.cookie,path({agreementId})));assert.ok(current.source);
   const queued=await requestSponsorAgreementDelivery(request(staff.cookie),{action:'create',operationId:crypto.randomUUID(),target:{agreementId},expectedHash:current.source.documentHash,recipient:other.email,subject:'Fictieve lege begeleidende tekst '+crypto.randomUUID(),message:''});
   let captured:any;globalThis.fetch=async(input,init)=>{if(String(input).startsWith(process.env.TEST_MAIL_API_URL!)&&init?.method==='POST')captured=JSON.parse(String(init.body));return originalFetch(input,init);};try{await deliverSponsorAgreementDelivery(queued.id);}finally{globalThis.fetch=originalFetch;}
-  assert.equal(captured.text,'Hierbij ontvang je de sponsorovereenkomst van Duindorp SV als PDF-bijlage.');assert.equal(captured.attachments.length,1);assert.doesNotMatch(captured.html,/Persoonlijk bekijken en ondertekenen/);assert.doesNotMatch(captured.text,/sponsorportaal/);
+  assert.ok(captured.text.startsWith('Hierbij ontvang je de sponsorovereenkomst van Duindorp SV als PDF-bijlage.'));assert.equal(captured.attachments.length,1);assert.match(captured.html,/Overeenkomst bekijken en ondertekenen/);assert.doesNotMatch(captured.text,/sponsorportaal/);
   const [row]=await sql`select status,message,provider_id,signer_user_id from cms_sponsor_agreement_deliveries where id=${queued.id}`;assert.equal(row.status,'accepted');assert.equal(row.message,'');assert.ok(row.provider_id);assert.equal(row.signer_user_id,null);assert.equal((await sql`select id from cms_sponsor_memberships where sponsor_id=${winner.sponsorId} and user_id=${other.id}`).length,0);assert.equal((await counts()).agreements,1);
+ });
+ await t.test('slow sealed-file downloads release workspace locks and sender revocation still prevents sending',{skip:process.env.MEDIA_DRIVER!=='s3',timeout:15000},async t=>{
+  const current=await readSponsorAgreementComposer(request(staff.cookie,path({agreementId})));assert.ok(current.source);
+  const queued=await requestSponsorAgreementDelivery(request(staff.cookie),{action:'create',operationId:crypto.randomUUID(),target:{agreementId},expectedHash:current.source.documentHash,recipient:other.email,subject:'Fictieve trage opslag '+crypto.randomUUID(),message:''});
+  await sql`update cms_jobs set run_at='2200-01-01' where payload->>'deliveryId'=${queued.id}`;
+  const [file]=await sql`select f.storage_key from cms_sponsor_files f join cms_sponsor_agreement_deliveries d on d.file_id=f.id where d.id=${queued.id}`;
+  let release!:()=>void,started!:()=>void,providerCalls=0;
+  const gate=new Promise<void>(resolve=>{release=resolve}),reading=new Promise<void>(resolve=>{started=resolve}),originalSend=S3Client.prototype.send;
+  const mocked=t.mock.method(S3Client.prototype,'send',async function(this:S3Client,command:any){if(command instanceof GetObjectCommand&&command.input.Key===file.storage_key){started();await gate;}return (originalSend as any).call(this,command);} as any);
+  globalThis.fetch=async(input,init)=>{if(String(input).startsWith(process.env.TEST_MAIL_API_URL!)&&init?.method==='POST')providerCalls++;return originalFetch(input,init);};
+  const dispatch=deliverSponsorAgreementDelivery(queued.id);let timer:ReturnType<typeof setTimeout>|undefined;
+  try{
+   await Promise.race([reading,new Promise<never>((_,reject)=>{timer=setTimeout(()=>reject(new Error('Sealed storage read did not begin')),8000);})]);if(timer)clearTimeout(timer);
+   const [lock]=await sql.begin(async tx=>tx`select pg_try_advisory_xact_lock(736403) as available`);assert.equal(lock.available,true,'Storage I/O must not hold the global workspace lock');
+   await sql`update cms_memberships set role_id='sponsor' where user_id=${staff.id}`;
+   release();await dispatch;assert.equal(providerCalls,0);
+   const [row]=await sql`select status from cms_sponsor_agreement_deliveries where id=${queued.id}`;assert.equal(row.status,'cancelled');
+  }finally{if(timer)clearTimeout(timer);release();await dispatch.catch(()=>{});mocked.mock.restore();globalThis.fetch=originalFetch;await sql`update cms_memberships set role_id='sponsorcommissie' where user_id=${staff.id}`;}
  });
  await t.test('expired provider window and revoked sender rights stop dispatch; cached operations recheck rights',async()=>{
   const current=await readSponsorAgreementComposer(request(staff.cookie,path({agreementId})));assert.ok(current.source);const create=(subject:string)=>({action:'create',operationId:crypto.randomUUID(),target:{agreementId},expectedHash:current.source!.documentHash,recipient:'extern@example.invalid',subject,message:''});

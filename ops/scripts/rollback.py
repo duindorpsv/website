@@ -21,9 +21,15 @@ def rollback(target):
     state = STATE_ROOT / target
     with open(state / 'deploy.lock', 'a') as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        installed = installed_configuration(target)
+        if target == 'production':
+            from runtime_state import RuntimeState
+            registered = json.loads(read_private(state / 'current.json'))
+            if RuntimeState(state, installed, command, ready).rollback(registered):
+                print('Verified local runtime restored; GitHub registration and run watermark preserved')
+                return
         previous = json.loads(read_private(state / 'previous.json'))
         release = validate(previous['release'], target)
-        installed = installed_configuration(target)
         validate_configuration(read_generation(state, previous['configuration']), target, installed)
         environment = compose_environment(target, installed, state, previous['configuration'], release, REGISTRY)
         command(['docker', 'compose', '-p', 'duindorp-' + target,

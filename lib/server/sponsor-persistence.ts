@@ -1,3 +1,4 @@
+import {SPONSOR_CONCEPT_MAIL_KINDS,SPONSOR_AGREEMENT_MAIL_KINDS} from './sponsor-mail-job-kinds';
 import type {CmsPerson,CmsState} from '../cms/types';
 import {donorEntitySchemas,sponsorshipEntitySchemas} from '../cms/sponsorship-schema';
 import {directorySchema} from '../cms/directory-schema';
@@ -24,16 +25,48 @@ const personDraft=(person:CmsPerson)=>{
  const {id,name,role='',group='',teamId='',bio='',mediaId='',email='',phone='',showContact=false,published=false,order=0,sportlinkId}=person;
  return {id,name,role,group,teamId,bio,mediaId,email,phone,showContact,published,order,...(sportlinkId?{sportlinkId}:{} )};
 };
+/** Withdrawals share the signer/worker locks: either sending/signing completes
+ * first or all pending authorization and mail intent is retired atomically. */
+async function retireSponsorDocumentIntents(tx:any,p:Principal,before:DomainStore,state:CmsState,requestId:string){
+ const original=before.state.sponsorship!,current=state.sponsorship!;
+ const proposals=current.proposals.filter(row=>row.status==='withdrawn'&&original.proposals.some(old=>old.id===row.id&&(old.status!=='withdrawn'||row.supersededByProposalId&&old.supersededByProposalId!==row.supersededByProposalId)));
+ const agreements=current.agreements.filter(row=>row.status==='cancelled'&&original.agreements.some(old=>old.id===row.id&&(old.status!=='cancelled'||row.supersededByProposalId&&old.supersededByProposalId!==row.supersededByProposalId)));
+ const proposalIds=proposals.map(row=>row.id),agreementIds=agreements.map(row=>row.id),references=[...proposalIds,...agreementIds];
+ if(!references.length)return;
+ if(agreementIds.length){
+  await tx`update cms_sponsor_signing_links set revoked_at=coalesce(revoked_at,clock_timestamp()) where agreement_id in ${tx(agreementIds)}`;
+  await tx`update cms_sponsor_signing_challenges set status='revoked' where agreement_id in ${tx(agreementIds)} and status='pending'`;
+  await tx`update cms_sponsor_agreement_deliveries set status='cancelled',last_error='Deze documentversie is ingetrokken.' where agreement_id in ${tx(agreementIds)} and status in ('queued','failed')`;
+ }
+ if(proposalIds.length)await tx`update cms_sponsor_concepts set status='cancelled',last_error='Deze documentversie is ingetrokken.' where proposal_id in ${tx(proposalIds)} and status in ('queued','failed')`;
+ await tx`update cms_sponsor_deliveries set status='cancelled' where reference_id in ${tx(references)} and status in ('queued','failed')`;
+ await tx`update cms_jobs set status='cancelled',lease_until=null,lease_owner=null where status in ('pending','processing') and (
+  kind in ('sponsor-notification','sponsor-document-mail') and payload->>'deliveryId' in (select id from cms_sponsor_deliveries where reference_id in ${tx(references)})
+  or kind in ${tx(SPONSOR_CONCEPT_MAIL_KINDS)} and payload->>'deliveryId' in (select id::text from cms_sponsor_concepts where proposal_id in ${tx(references)})
+  or kind in ${tx(SPONSOR_AGREEMENT_MAIL_KINDS)} and payload->>'deliveryId' in (select id::text from cms_sponsor_agreement_deliveries where agreement_id in ${tx(references)})
+ )`;
+ for(const row of [...proposals,...agreements])await tx`insert into cms_audit(id,actor_id,action,record_id,request_id,metadata) values (${crypto.randomUUID()},${p.id},${row.supersededByProposalId?'sponsor-document-revised':'sponsor-document-withdrawn'},null,${requestId},${tx.json({sourceId:row.id,sponsorId:row.sponsorId,...(row.supersededByProposalId?{revisionProposalId:row.supersededByProposalId}:{})})})`;
+}
 /** Domain writes share the existing content lock and leave every live snapshot intact. */
 export async function persistDomainStore(tx:any,p:Principal,before:DomainStore,state:CmsState,requestId:string,uploaded:string[]=[]){
  const original=before.state,sponsors=state.sponsorship!,directory=state.directory!;
+ // JSON signatures are checked by the store loader. Also reject cancellation
+ // when independent evidence or dependent finance/execution rows exist.
+ for(const agreement of sponsors.agreements){
+  const old=original.sponsorship!.agreements.find(row=>row.id===agreement.id);
+  if(agreement.status!=='cancelled'||!old||same(old,agreement))continue;
+  if(!['awaiting-signature','cancelled'].includes(old.status)||old.signatures.length||old.signedAt||agreement.signatures.length||agreement.signedAt)throw new CmsError('agreement-signed','Een overeenkomst met een handtekening kan niet worden ingetrokken of herzien.',409);
+  const [evidence]=await tx`select exists(select 1 from cms_sponsor_signatures where agreement_id=${agreement.id}) or exists(select 1 from cms_sponsor_records where kind in ('invoices','tasks') and data->>'agreementId'=${agreement.id}) as present`;
+  if(evidence.present)throw new CmsError('agreement-in-use','Deze overeenkomst heeft ondertekenbewijs, facturen of uitvoeringsafspraken en kan niet worden ingetrokken.',409);
+ }
  validateIds(state.people);validateIds(sponsors.sponsors);
  for(const company of sponsors.sponsors){
   const old=original.sponsorship!.sponsors.find(s=>s.id===company.id);if(same(old,company))continue;
   const result=sponsorshipEntitySchemas.sponsors.safeParse([company]);
   if(!result.success)throw new CmsError('validation','Controleer de bedrijfsgegevens: '+result.error.issues[0].message,422);
   const data=result.data[0];data.demo=false;
-  await tx`insert into cms_sponsor_companies(id,data) values (${company.id},${tx.json(data)}) on conflict(id) do update set data=excluded.data,version=cms_sponsor_companies.version+1,updated_at=now()`;
+  const saved=await tx`insert into cms_sponsor_companies(id,data) values (${company.id},${tx.json(data)}) on conflict(id) do update set data=excluded.data,version=cms_sponsor_companies.version+1,updated_at=now() where coalesce(cms_sponsor_companies.data->>'deletedAt','')='' returning id`;
+  if(!saved.length)throw new CmsError('sponsor-deleted','Deze relatie is verwijderd. Maak een nieuwe relatie aan.',409);
  }
  // Preserve original JSON bytes rather than deriving historical hashes from JSONB.
  for(const kind of sponsorKinds){
@@ -66,6 +99,7 @@ export async function persistDomainStore(tx:any,p:Principal,before:DomainStore,s
   // Only the explicit template-removal command can remove an unused live resource.
   if(kind==='contractTemplates')for(const old of previous)if(!values.some((v:any)=>v.id===old.id))await tx`delete from cms_sponsor_records where id=${old.id} and kind='contractTemplates'`;
  }
+ await retireSponsorDocumentIntents(tx,p,before,state,requestId);
  for(const person of state.people){
   const old=original.people.find(v=>v.id===person.id);if(same(old,person))continue;
   const data=personDraft(person);
@@ -140,5 +174,21 @@ export async function persistDomainStore(tx:any,p:Principal,before:DomainStore,s
   await tx`insert into cms_directory_invitations(id,person_id,email,scope,sponsor_id,sponsor_roles,token_hash,status,created_by,expires_at) values (${invite.id},${invite.personId},${invite.email},${invite.scope},${invite.sponsorId||null},${invite.sponsorRoles},${invite.token},${invite.status},${p.id},${invite.expiresAt})`;
  }
  for(const event of directory.events)if(!original.directory!.events.some(v=>v.id===event.id))await tx`insert into cms_directory_events(id,person_id,actor_id,action,created_at) values (${event.id},${event.personId},${p.id},${event.action},now())`;
+ for(const company of original.sponsorship!.sponsors)if(!sponsors.sponsors.some(value=>value.id===company.id)){
+  // Tombstones preserve foreign keys and immutable contracts, invoices and
+  // evidence. Every active workspace query excludes this company's dossier.
+  await tx`update cms_sponsor_companies set data=data||jsonb_build_object('deletedAt',to_char(now() at time zone 'UTC','YYYY-MM-DD"T"HH24:MI:SS.MS"Z"'),'deletedBy',${p.id}::text,'publicEnabled',false),version=version+1,updated_at=now() where id=${company.id}`;
+  await tx`delete from cms_sponsor_memberships where sponsor_id=${company.id}`;
+  await tx`update cms_directory_profiles set data=jsonb_set(data,'{sponsorIds}',coalesce(data->'sponsorIds','[]'::jsonb)-${company.id}),version=version+1,updated_at=now() where coalesce(data->'sponsorIds','[]'::jsonb) ? ${company.id}`;
+  await tx`update cms_directory_invitations set status='revoked',code_hash=null,code_nonce_hash=null where sponsor_id=${company.id} and status='pending'`;
+  await tx`delete from cms_directory_invitation_views where invitation_id in (select id from cms_directory_invitations where sponsor_id=${company.id})`;
+  await tx`update cms_sponsor_signing_challenges set status='revoked' where sponsor_id=${company.id} and status='pending'`;
+  await tx`update cms_sponsor_logo_uploads set expires_at=least(expires_at,clock_timestamp()) where sponsor_id=${company.id}`;
+  await tx`update cms_sponsor_deliveries set status='cancelled' where sponsor_id=${company.id} and status in ('queued','failed')`;
+  await tx`update cms_sponsor_concepts set status='cancelled',last_error='De relatie is verwijderd.' where sponsor_id=${company.id} and status in ('queued','failed')`;
+  await tx`update cms_sponsor_agreement_deliveries set status='cancelled',last_error='De relatie is verwijderd.' where sponsor_id=${company.id} and status in ('queued','failed')`;
+  await tx`update cms_jobs set status='cancelled',lease_until=null,lease_owner=null where status in ('pending','processing') and kind in ${tx(['sponsor-notification','sponsor-document-mail',...SPONSOR_CONCEPT_MAIL_KINDS,...SPONSOR_AGREEMENT_MAIL_KINDS])} and (payload->>'deliveryId' in (select id from cms_sponsor_deliveries where sponsor_id=${company.id}) or payload->>'deliveryId' in (select id from cms_sponsor_concepts where sponsor_id=${company.id}) or payload->>'deliveryId' in (select id from cms_sponsor_agreement_deliveries where sponsor_id=${company.id}))`;
+  await tx`insert into cms_audit(id,actor_id,action,record_id,request_id,metadata) values (${crypto.randomUUID()},${p.id},'deleteSponsor',null,${requestId},${tx.json({sponsorId:company.id,name:company.name,archivedDocuments:true})})`;
+ }
  await tx`insert into cms_audit(id,actor_id,action,record_id,request_id,metadata) values (${crypto.randomUUID()},${p.id},'private-workspace-update',null,${requestId},${tx.json({})})`;
 }

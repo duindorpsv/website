@@ -1,6 +1,4 @@
 import {randomBytes} from 'node:crypto';
-import {Webhook} from 'svix';
-import {z} from 'zod';
 import {sqlClient} from '../../db';
 import {actorPrincipal} from './permissions';
 import {env} from './env';
@@ -68,24 +66,5 @@ export async function deliverNewsletter(payload:{deliveryId:string;actorId:strin
  });
  if(retry)throw new CmsError('newsletter-retry','De nieuwsbriefaflevering wacht op een nieuwe poging.',503);
 }
-const eventSchema=z.object({type:z.string().max(100),created_at:z.string().datetime(),data:z.object({email_id:z.string().uuid(),tags:z.record(z.string()).optional()}).passthrough()}).passthrough();
-export async function newsletterWebhook(raw:string,headers:Headers){
- const sql=sqlClient(),[config]=await sql`select data from cms_newsletter_resources where id='newsletter-provider'`,secret=process.env.RESEND_WEBHOOK_SECRET||config?.data.webhookSecret;
- if(!secret)throw new CmsError('webhook-unconfigured','De webhook is nog niet geconfigureerd.',503);
- let verified:unknown;try{new Webhook(secret).verify(raw,{'svix-id':headers.get('svix-id')||'','svix-timestamp':headers.get('svix-timestamp')||'','svix-signature':headers.get('svix-signature')||''});verified=JSON.parse(raw);}catch{throw new CmsError('webhook-signature','Ongeldige webhookhandtekening.',400);}
- const event=eventSchema.parse(verified),id=z.string().min(1).max(200).parse(headers.get('svix-id'));
- const states:Record<string,string>={'email.delivered':'delivered','email.bounced':'suppressed','email.complained':'suppressed','email.failed':'failed','email.suppressed':'suppressed'};
- if(!states[event.type])return {ok:true};
- await sql.begin(async tx=>{
-  const correlation=z.string().uuid().safeParse(event.data.tags?.newsletter_delivery);
-  const [initial]=await tx`select id,email from cms_newsletter_deliveries where provider_id=${event.data.email_id} or id=${correlation.success?correlation.data:''}`;if(!initial)return;
-  await newsletterLock(tx,initial.email);const contacts=await tx`select id from cms_newsletter where lower(btrim(email))=${newsletterEmail(initial.email)} for update`;
-  const [row]=await tx`select * from cms_newsletter_deliveries where id=${initial.id} for update`;if(!row||row.provider_id&&row.provider_id!==event.data.email_id)return;
-  const inserted=await tx`insert into cms_newsletter_events(id,provider_id,kind,occurred_at) values (${id},${event.data.email_id},${event.type},${event.created_at}) on conflict(id) do nothing returning id`;if(!inserted.length)return;
-  const next=states[event.type],at=new Date(event.created_at).getTime(),previous=row.provider_event_at?new Date(row.provider_event_at).getTime():0;
-  // A complaint/bounce is a global prohibition, even if an older delivered event arrives later.
-  if(next==='suppressed')for(const contact of contacts)await tx`update cms_newsletter set status='suppressed',unsubscribed_at=coalesce(unsubscribed_at,now()),version=version+1 where id=${contact.id}`;
-  if(row.status==='suppressed'||at<previous&&next!=='suppressed')return;
-  await tx`update cms_newsletter_deliveries set status=${next},provider_id=${event.data.email_id},provider_event_at=${event.created_at},updated_at=now() where id=${row.id}`;
- });return {ok:true};
-}
+// Backwards-compatible export for newsletter callers; the endpoint serves all club mail.
+export {resendWebhook as newsletterWebhook} from './resend-webhook';

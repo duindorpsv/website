@@ -69,6 +69,14 @@ test('invalid recipients, reply-to and header injection never reach Resend',asyn
  let called=false;globalThis.fetch=async()=>{called=true;throw new Error('Unexpected network');};
  for(const change of [{to:[]},{to:['invalid']},{replyTo:'invalid'},{subject:'Hello\r\nBCC: bad@example.org'},{messageId:'id\nother'}])await assert.rejects(sendMail({...input,...change}),(e:any)=>e.code==='mail-invalid');assert.equal(called,false);
 });
+test('one generated PDF and five extras are supported while excessive count and aggregate attachment bytes stop before provider access',async()=>{
+ let calls=0;globalThis.fetch=async()=>{calls++;return Response.json(receipt());};
+ const attachment={filename:'fictitious.pdf',content:Buffer.from('%PDF-1.4\n%%EOF').toString('base64')};
+ await sendMail({...input,attachments:Array.from({length:6},()=>attachment)});assert.equal(calls,1);
+ await assert.rejects(sendMail({...input,attachments:Array.from({length:7},()=>attachment)}),(error:any)=>error.code==='mail-invalid');
+ const large={filename:'bounded.pdf',content:Buffer.alloc(3*1024*1024).toString('base64')};
+ await assert.rejects(sendMail({...input,attachments:Array.from({length:6},()=>large)}),(error:any)=>error.code==='mail-invalid');assert.equal(calls,1);
+});
 test('production rejects test redirection and requires Resend, HTTPS and S3',()=>{
  Object.assign(process.env,{APP_ENV:'production',APP_BASE_URL:'https://club.example.org',MEDIA_DRIVER:'s3'});assert.throws(env,/TEST_MAIL_TO/);process.env.TEST_MAIL_TO='';assert.equal(env().APP_ENV,'production');
  process.env.RESEND_API_KEY='';assert.throws(env,/RESEND_API_KEY/);process.env.RESEND_API_KEY=settings.RESEND_API_KEY;process.env.APP_BASE_URL='http://club.example.org';assert.throws(env,/HTTPS/);

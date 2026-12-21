@@ -52,8 +52,18 @@ export async function provisionDatabase(sql:any,password:string,onStage:(stage:P
   await sql`revoke update,delete on cms_audit,cms_revisions,cms_publications from duindorp_app`;
   // Financial reservations and archived invoice documents are append-only.
   // During rolling provisioning the new additive migration may not exist yet.
-  for(const table of ['cms_invoice_numbers','cms_donor_invoice_documents']){
+  for(const table of ['cms_invoice_numbers','cms_donor_invoice_documents','cms_board_operations','cms_board_revisions','cms_resend_events','cms_vacancy_publications','cms_vacancy_operations','cms_vacancy_placements']){
     const [found]=await sql`select to_regclass(${'public.'+table}) is not null as present`;
     if(found.present)await sql`revoke update,delete on ${sql('public.'+table)} from duindorp_app`;
   }
+  const [mailAttachments]=await sql`select to_regclass('public.cms_sponsor_mail_attachments') is not null as present`;
+  if(mailAttachments.present){await sql`revoke update,delete,truncate on cms_sponsor_mail_attachments from duindorp_app`;await sql`grant update(removed_at) on cms_sponsor_mail_attachments to duindorp_app`;}
+  const [paymentLinks]=await sql`select to_regclass('public.cms_invoice_payment_links') is not null as present`;
+  if(paymentLinks.present)await sql`revoke delete,truncate on cms_invoice_payment_links from duindorp_app`;
+  const [weeklyReminders]=await sql`select to_regclass('public.cms_sponsor_weekly_reminders') is not null as present`;
+  if(weeklyReminders.present)await sql`revoke delete,truncate on cms_sponsor_weekly_reminders from duindorp_app`;
+  const [weeklySchedule]=await sql`select to_regclass('public.cms_sponsor_weekly_reminder_schedule') is not null as present`;
+  if(weeklySchedule.present)await sql`revoke insert,update,delete,truncate on cms_sponsor_weekly_reminder_schedule from duindorp_app`;
+  const [weeklyRuns]=await sql`select to_regclass('public.cms_sponsor_weekly_reminder_runs') is not null as present`;
+  if(weeklyRuns.present)await sql`revoke update,delete,truncate on cms_sponsor_weekly_reminder_runs from duindorp_app`;
 }
