@@ -112,6 +112,7 @@ def deploy(target, request):
         latest = state / 'latest-run-id'
         if latest.exists() and int(read_private(latest)) > release['runId']:
             raise ValueError('Stale deployment rejected')
+        runtime = None
         if previous:
             previous_release = validate(previous['release'], target)
             if (previous_release['runId'] > release['runId']
@@ -130,10 +131,16 @@ def deploy(target, request):
             for key in ('S3_ENDPOINT', 'S3_BUCKET', 'S3_REGION'):
                 require(values[key] == old_values[key],
                         key + ' changed; migrate media before changing its storage location')
-            if previous['release'] == release and previous['configuration'] == fingerprint(values):
+            if target == 'production':
+                from runtime_state import RuntimeState
+                runtime = RuntimeState(state, config, command, ready)
+                runtime.capture(previous)
+            if (previous['release'] == release and previous['configuration'] == fingerprint(values)
+                    and not (runtime and runtime.active)):
                 print('Release and GitHub configuration already active')
                 return
         identifier = write_generation(state, values, target)
+        next_registered = {'release': release, 'configuration': identifier}
         environment = compose_environment(target, config, state, identifier, release, REGISTRY)
         with tempfile.TemporaryDirectory(prefix='duindorp-registry-') as registry:
             environment['DOCKER_CONFIG'] = registry
@@ -148,8 +155,11 @@ def deploy(target, request):
                 raise ValueError('Image tree label mismatch')
             environment['DUINDORP_INITIAL_BACKUP'] = 'true' if previous is None else 'false'
             if previous:
-                environment['DUINDORP_SNAPSHOT_CONFIGURATION'] = previous['configuration']
+                environment['DUINDORP_SNAPSHOT_CONFIGURATION'] = (
+                    runtime.active['configuration'] if runtime and runtime.active else previous['configuration'])
             command([str(CONFIG_ROOT / target / 'backup.sh')], environment)
+            if runtime:
+                runtime.begin(next_registered)
             try:
                 command([*compose, '--profile', 'migration', 'run', '--rm', 'migration'], environment)
                 command([*compose, '--profile', 'bootstrap', 'run', '--rm', 'provision'], environment)
@@ -158,17 +168,22 @@ def deploy(target, request):
                 command([*compose, 'up', '-d', '--wait', '--wait-timeout', '120', 'web', 'worker'], environment)
                 ready(config['webPort'], release['digest'])
             except Exception:
-                if previous:
+                if runtime and runtime.active:
+                    runtime.restore()
+                elif previous:
                     restored = compose_environment(target, config, state, previous['configuration'],
                                                    previous['release'], REGISTRY)
                     restored['DOCKER_CONFIG'] = registry
                     command([*compose, 'up', '-d', '--wait', '--wait-timeout', '120', 'web', 'worker'], restored)
                     ready(config['webPort'], previous['release']['digest'])
+                if runtime:
+                    runtime.abort()
                 raise
-            if previous:
-                atomic_private(state / 'previous.json', json.dumps(previous, indent=2))
-            atomic_private(latest, str(release['runId']))
-            atomic_private(current, json.dumps({'release': release, 'configuration': identifier}, indent=2))
+            if not (runtime and runtime.commit(next_registered)):
+                if previous:
+                    atomic_private(state / 'previous.json', json.dumps(previous, indent=2))
+                atomic_private(latest, str(release['runId']))
+                atomic_private(current, json.dumps(next_registered, indent=2))
             print('Deployment healthy: ' + target + ' ' + release['digest'])
 
 

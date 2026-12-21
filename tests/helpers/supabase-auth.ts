@@ -27,8 +27,16 @@ export async function emailCodeFixture(email:string,resetCooldown=true){
  const sql=sqlClient(),operation='login-'+createHash('sha256').update(nonce).digest('hex');
  await sql`update cms_jobs set run_at='1800-01-01T00:00:00Z' where operation_id=${operation} and status='pending'`;
  await runOnce();
- const [job]=await sql`select status,last_error from cms_jobs where operation_id=${operation}`;
- if(job?.status!=='done')throw new Error('Synthetic code delivery failed: '+(job?.last_error||'unknown'));
+ // Browser checks also run the real worker. It may own this job while our
+ // runOnce skips its lease or handles another job; await this challenge only.
+ const deadline=Date.now()+10000;
+ for(;;){
+  const [job]=await sql`select status,last_error from cms_jobs where operation_id=${operation}`;
+  if(job?.status==='done')break;
+  if(!job||!['pending','processing'].includes(job.status)||Date.now()>=deadline)
+   throw new Error('Synthetic code delivery failed: '+(job?.status||'missing')+' ('+(job?.last_error||'no-error-code')+')');
+  await new Promise(resolve=>setTimeout(resolve,100));
+ }
  return {response,cookie,code:await capturedEmailCode(email,after),operation};
 }
 export async function loginEmail(email:string){

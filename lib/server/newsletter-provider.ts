@@ -3,7 +3,8 @@ import {z} from 'zod';
 import {env} from './env';
 import {mailApiEndpoint} from './mail';
 import {CmsError} from './errors';
-const events=['email.delivered','email.bounced','email.complained','email.failed','email.suppressed'];
+import {resendEventTypes} from '../cms/resend-status';
+const events=[...resendEventTypes];
 /** Explicit administrator action; reuses the existing GitHub-managed Resend key. */
 export async function connectNewsletterProvider(){
  const config=env(),endpoint=new URL('/api/webhooks/resend',config.APP_BASE_URL).href,base=mailApiEndpoint(config);

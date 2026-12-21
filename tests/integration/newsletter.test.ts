@@ -13,12 +13,10 @@ import type {Principal} from '../../lib/server/permissions';
 assertLocalSupabaseTests();const sql=sqlClient();
 after(async()=>{await closeDb();});
 test('newsletter uses real shared transactions, provider HTTP, fenced worker deliveries, consent and signed events',async()=>{
- const tag=crypto.randomUUID().slice(0,8),actorId='newsletter-owner-'+tag,roleId='newsletter-role-'+tag;
+ const tag=crypto.randomUUID().slice(0,8),actorId='newsletter-owner-'+tag,roleId='admin';
  const actor:Principal={id:actorId,name:'Nieuwsbrief fixture',email:actorId+'@example.invalid',roleId,teamScoped:false,teams:[],departments:[],grants:[{module:'*',action:'*'}],mfa:false};
  await sql`insert into auth_user(id,name,email) values (${actorId},${actor.name},${actor.email})`;
- await sql`insert into cms_roles(id,name) values (${roleId},'Newsletter fixture')`;
  await sql`insert into cms_memberships(user_id,role_id) values (${actorId},${roleId})`;
- await sql`insert into cms_grants(role_id,module,action) values (${roleId},'*','*')`;
  const command=(action:string,rest:any={},who=actor)=>mutateNewsletter(who,{operationId:crypto.randomUUID(),action,...rest});
  const version=async(id:string)=>(await sql`select version from cms_newsletter_resources where id=${id}`)[0].version;
  const contactId='newsletter-contact-'+tag,email='newsletter-'+tag+'@example.org';
@@ -74,7 +72,9 @@ test('newsletter uses real shared transactions, provider HTTP, fenced worker del
   assert.equal(httpCalls,2);assert.equal(receipts.size,1,'stable Resend idempotency key survives uncertain acceptance and concurrent retries');
   const [accepted]=await sql`select * from cms_newsletter_deliveries where id=${delivery.id}`;assert.equal(accepted.status,'accepted');assert.ok(accepted.provider_id);
   const message=[...receipts.values()][0].body;assert.ok(message.html.includes('Beste Noor,'));assert.ok(message.headers['List-Unsubscribe-Post']);assert.ok(message.tags.some((t:any)=>t.name==='newsletter_delivery'));
+  const [connected]=await sql`select data from cms_newsletter_resources where id='newsletter-provider'`;assert.ok(connected.data.webhookId);
   const secret='whsec_'+randomBytes(32).toString('base64');await command('webhook',{data:{secret}});
+  assert.equal((await sql`select data from cms_newsletter_resources where id='newsletter-provider'`)[0].data.webhookId,connected.data.webhookId,'Manual signing-secret rotation preserves the existing Resend webhook identity');
   const webhook=new Webhook(secret),occurred=new Date(),eventId='msg_'+crypto.randomUUID();
   const body=JSON.stringify({type:'email.delivered',created_at:occurred.toISOString(),data:{email_id:accepted.provider_id,tags:{newsletter_delivery:accepted.id}}});
   const headers=new Headers({'svix-id':eventId,'svix-timestamp':String(Math.floor(occurred.getTime()/1000)),'svix-signature':webhook.sign(eventId,occurred,body)});

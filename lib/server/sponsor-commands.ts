@@ -1,3 +1,4 @@
+import {validateSponsorTemplateAttachments} from './sponsor-mail-attachments';
 import {domainCommandVersionKey} from '../cms/domain-commands';
 import {queueSponsorDocumentMail} from './sponsor-document-mail';
 import {queueSponsorReminder} from './sponsor-reminders';
@@ -8,7 +9,7 @@ import * as sponsorship from '../cms/sponsorship';
 import * as donors from '../cms/donors';
 import * as numbering from '../cms/invoice-numbering';
 import {reserveNewInvoiceNumbers,validateStoredNumbering} from './invoice-numbers';
-import {queueDonorInvoiceMail} from './donor-invoices';
+import {requestInvoiceMail} from './invoice-mail';
 import {deleteObject} from './storage';
 import {withDomainIds} from '../cms/domain-commands';
 import type {SponsorSigningParty} from '../cms/sponsorship-types';
@@ -24,7 +25,7 @@ import {checkSponsorLogoReference,claimSponsorLogoUploads} from './sponsor-logos
 const portalCommands=new Set(['acceptSponsorProposal','requestSponsorBusinessChange','requestSponsorProfile','saveSponsorMaterial','registerSponsorEvent','cancelSponsorEvent','requestDirectoryGuardian','requestSponsorSigningCode','trySignSponsorAgreement']);
 const donorCommands=new Set(['saveDonor','saveDonorContribution','issueDonorInvoice','markDonorInvoicePaid','cancelDonorInvoice','sendDonorInvoice']);
 const documentMailCommands=new Set(['sendSponsorProposal','createSponsorAgreement','sendSponsorDocumentEmail']);
-const draftCommands=new Set(['saveSponsorProposal','deleteSponsorDraft']);
+const draftCommands=new Set(['saveSponsorProposal','deleteSponsorDraft','deleteSponsor','reviseSponsorProposal','reviseSponsorAgreement','withdrawSponsorProposal','cancelSponsorAgreement']);
 const directoryCommands=new Set(['saveDirectoryPerson','bindDirectoryAccount','setDirectoryAccountActive','createDirectoryInvitation','revokeDirectoryInvitation','saveDirectoryGuardian','approveDirectoryGuardian','saveDirectoryAssignment','removeDirectoryAssignment','importDirectoryPeople']);
 type PreparedMail={to:string;subject:string;text:string;id:string;kind:'invitation'|'signature';link?:{label:string;href:string}};
 const failOtp=()=>new CmsError('otp-invalid','De ondertekeningscode is ongeldig of verlopen. Vraag zo nodig een nieuwe code aan.',422);
@@ -32,7 +33,7 @@ function asError(error:unknown):never{if(error instanceof CmsError)throw error;t
 function commandAction(name:string,args:any[],before?:DomainStore):'create'|'update'|'delete'|'publish'|'manage'{
  if(['tryCountersignSponsorAgreement','saveSponsorSettings'].includes(name)||name==='requestSponsorSigningCode'&&args[1]==='club')return 'manage';
  if(name==='approveSponsorProfile')return 'publish';
- if(['removeDirectoryAssignment','revokeDirectoryInvitation','removeSponsorMembership','removeSponsorContractTemplate','deleteSponsorDraft'].includes(name))return 'delete';
+ if(['removeDirectoryAssignment','revokeDirectoryInvitation','removeSponsorMembership','removeSponsorContractTemplate','deleteSponsorDraft','deleteSponsor','withdrawSponsorProposal','cancelSponsorAgreement'].includes(name))return 'delete';
  if(name==='saveDirectoryPerson')return before?.people.has(args[0].person.id)?'update':'create';
  if(name==='saveSponsor')return before?.state.sponsorship!.sponsors.some(value=>value.id===args[0].id)?'update':'create';
  if(name==='saveDirectoryAssignment')return before?.state.directory!.assignments.some(value=>value.id===args[0].id)?'update':'create';
@@ -47,6 +48,7 @@ function checkCommandRight(p:WorkspaceActor['p'],mode:string,name:string,args:an
  if(name==='saveInvoiceNumberingSettings'){if(mode==='portal')throw new CmsError('forbidden','Deze handeling is niet beschikbaar in het portaal.',403);if(args[0]?.donors)requireDonorRight(p,'settings');if(args[0]?.sponsors)requireWrite(p,'sponsors','manage');return;}
  if(documentMailCommands.has(name))requireWrite(p,'sponsors','update');
  if(mode==='portal'){if(!portalCommands.has(name))throw new CmsError('forbidden','Deze handeling is niet beschikbaar in het portaal.',403);return;}
+ if(['reviseSponsorProposal','reviseSponsorAgreement'].includes(name)){requireWrite(p,'sponsors','update');requireWrite(p,'sponsors','create');return;}
  if(portalCommands.has(name)&&!['requestSponsorSigningCode'].includes(name)&&name!=='requestDirectoryGuardian')throw new CmsError('forbidden','Gebruik je eigen bedrijfsportaal voor deze handeling.',403);
  if(['saveMembership','removeSponsorMembership'].includes(name)&&globalRight(p,'users','manage'))return;
  if(directoryCommands.has(name)){
@@ -85,7 +87,29 @@ export async function workspaceCommands(request:Request,value:unknown,portal=fal
  });
  // Cached results still require current session validity and current command rights.
  await sqlClient().begin(async tx=>{const p=await freshActor(tx,actor);for(const command of commands)if(donorCommands.has(command.name)||command.name==='saveInvoiceNumberingSettings'||documentMailCommands.has(command.name)||draftCommands.has(command.name)){checkCommandRight(p,input.mode,command.name,command.args);if(command.name==='saveSponsorProposal'){const [row]=await tx`select data from cms_sponsor_records where id=${command.args[0].id} and kind='proposals'`;if(row&&(row.data.deletedAt||row.data.status!=='draft'))throw new CmsError('draft-closed','Dit concept is verwijderd of al omgezet. Laad het actuele dossier.',409);}}});
+ const donorMail=commands.find(command=>command.name==='sendDonorInvoice');
+ if(donorMail&&commands.length!==1)throw new CmsError('invoice-mail-separate','Open de factuur en verstuur de factuurmail afzonderlijk via Factuur versturen, zodat de Mollie-betaallink wordt gecontroleerd.',409);
  const cached=await existingOperation(input.operationId,actor.p.id,hash);if(cached)return cached;
+ if(donorMail){
+  const invoiceId=donorMail.args[0] as string,key='record:'+invoiceId;
+  await sqlClient().begin(async tx=>{
+   await workspaceLocks(tx);checkCommandRight(await freshActor(tx,actor),input.mode,donorMail.name,donorMail.args);
+   const [row]=await tx`select version from cms_sponsor_records where id=${invoiceId} and kind='donorInvoices'`;
+   if(!row)throw new CmsError('missing','Factuur niet gevonden.',404);
+   const [existing]=await tx`select id from cms_invoice_mail_deliveries where operation_id=${input.operationId}::uuid and actor_id=${actor.p.id} and source_kind='donors' and source_id=${invoiceId}`;
+   if(!existing)requireVersion(input.versions,{[key]:Number(row.version)},key);
+  });
+  // Reuse the real authenticated request; the worker never manufactures a
+  // session or payment authority for an old command or queued legacy task.
+  const delivery=await requestInvoiceMail(request,{action:'send',operationId:input.operationId,sourceKind:'donors',sourceId:invoiceId});
+  const versions=await sqlClient().begin(async tx=>{
+   checkCommandRight(await freshActor(tx,actor),input.mode,donorMail.name,donorMail.args);
+   const [row]=await tx`select version from cms_sponsor_records where id=${invoiceId} and kind='donorInvoices'`;
+   if(!row)throw new CmsError('missing','Factuur niet gevonden.',404);
+   return {[key]:Number(row.version)};
+  });
+  return {...delivery,mailStatus:delivery.delivery.status,issuedDonorInvoices:[],versions};
+ }
  if(commands.some(c=>c.name==='requestSponsorSigningCode'||c.name.startsWith('try'))&&commands.length!==1)throw new CmsError('validation','Voer de ondertekenstap afzonderlijk uit.',422);
  const signing=commands.find(c=>c.name==='trySignSponsorAgreement'||c.name==='tryCountersignSponsorAgreement');
  let attempted:any;
@@ -111,7 +135,7 @@ export async function workspaceCommands(request:Request,value:unknown,portal=fal
   let documentMailStatus='none';
   const documentMailIntents:{id:string;phase:'proposal'|'agreement'|'signed'}[]=[];
   if(portal&&commands.some(c=>c.name==='acceptSponsorProposal')){
-   const rows=await tx`select id,kind,data from cms_sponsor_records where kind in ('items','packages','proposals','agreements') and (sponsor_id is null or sponsor_id<>${input.companyId})`;
+   const rows=await tx`select id,kind,data from cms_sponsor_records where kind in ('items','packages','proposals','agreements') and (sponsor_id is null or sponsor_id<>${input.companyId} and exists(select 1 from cms_sponsor_companies c where c.id=cms_sponsor_records.sponsor_id and coalesce(c.data->>'deletedAt','')=''))`;
    for(const r of rows){if((state.sponsorship as any)[r.kind].some((v:any)=>v.id===r.id))continue;(state.sponsorship as any)[r.kind].push({...r.data,id:r.id});extraIds.add(r.id);}
   }
   for(const command of commands){
@@ -139,6 +163,7 @@ export async function workspaceCommands(request:Request,value:unknown,portal=fal
    if(name==='saveDirectoryGuardian'){
     const value=args[0],old=state.directory!.guardians.find(g=>g.id===value.id);value.requestedBy=old?.requestedBy||p.id;value.requestedAt=old?.requestedAt||new Date().toISOString();
    }
+   if(name==='saveSponsorContractTemplate'&&args[0].attachments!==undefined)args[0].attachments=await validateSponsorTemplateAttachments(tx,args[0].attachments);
    if(name==='saveSponsor'){
     const value=args[0],old=before.state.sponsorship!.sponsors.find(company=>company.id===value.id),profileKeys=['name','description','website','logoUrl'] as const;
     if((old?.publicEnabled||false)!==value.publicEnabled||value.publicEnabled&&(!old||old.publicFrom!==value.publicFrom||old.publicUntil!==value.publicUntil||profileKeys.some(key=>old.publicProfile[key]!==value.publicProfile[key])))requireWrite(p,'sponsors','publish');
@@ -177,7 +202,6 @@ export async function workspaceCommands(request:Request,value:unknown,portal=fal
      const changed=withDomainIds(input.operationId,offset,()=>fn(state,p.id,...args));
      if([...state.sponsorship!.invoices,...(state.sponsorship!.donors?.invoices||[])].some(row=>!invoiceIds.has(row.id)))await reserveNewInvoiceNumbers(tx,state.sponsorship!,previousNumbering,invoiceIds);
      if(name==='saveInvoiceNumberingSettings')await validateStoredNumbering(tx,state.sponsorship!);
-     if(name==='sendDonorInvoice'){const invoice=state.sponsorship!.donors!.invoices.find(row=>row.id===args[0])!;await queueDonorInvoiceMail(tx,invoice,p.id,input.operationId);}
      if(donorCommands.has(name)||name==='saveInvoiceNumberingSettings')await tx`insert into cms_audit(id,actor_id,action,record_id,request_id,metadata) values (${crypto.randomUUID()},${p.id},${name},null,${input.operationId},${tx.json({reference:typeof args[0]==='string'?args[0]:args[0]?.id||null,...(name==='markDonorInvoicePaid'?{paymentReference:args[1],method:'manual'}:{}),...(name==='cancelDonorInvoice'?{reason:args[1]}:{})})})`;
      if(name==='sendSponsorDocumentEmail')documentMailIntents.push({id:args[0],phase:args[1]==='agreement'&&changed.status==='signed'?'signed':args[1]});
      if(name==='sendSponsorProposal')documentMailIntents.push({id:changed.id,phase:'proposal'});
@@ -203,7 +227,7 @@ export async function workspaceCommands(request:Request,value:unknown,portal=fal
   for(const intent of documentMailIntents)documentMailStatus=(await queueSponsorDocumentMail(tx,intent.id,intent.phase,input.operationId,p.id)).status;
   for(const a of state.sponsorship!.agreements)if(a.status==='signed'&&before.state.sponsorship!.agreements.find(v=>v.id===a.id)?.status!=='signed')await tx`insert into cms_jobs(id,operation_id,kind,payload) values (${crypto.randomUUID()},${'sponsor-pdf-'+a.id},'sponsor-final-pdf',${tx.json({agreementId:a.id,actorId:p.id})}) on conflict(operation_id) do nothing`;
   for(const agreement of state.sponsorship!.agreements)if(agreement.status==='signed'&&!before.state.sponsorship!.agreements.some(old=>old.id===agreement.id&&old.status==='signed'))await queueSponsorDocumentMail(tx,agreement.id,'signed',input.operationId,p.id,false);
-  const response={ok:true,mailStatus:mails.length?'prepared':commands.some(command=>command.name==='sendDonorInvoice')?'queued':documentMailStatus,issuedDonorInvoices:commands.filter(command=>command.name==='issueDonorInvoice').map(command=>state.sponsorship!.donors!.invoices.find(invoice=>invoice.contributionId===command.args[0]&&invoice.status!=='cancelled')?.id).filter((id):id is string=>typeof id==='string'),versions:await committedVersions(tx,commands,before)};
+  const response={ok:true,mailStatus:mails.length?'prepared':documentMailStatus,issuedDonorInvoices:commands.filter(command=>command.name==='issueDonorInvoice').map(command=>state.sponsorship!.donors!.invoices.find(invoice=>invoice.contributionId===command.args[0]&&invoice.status!=='cancelled')?.id).filter((id):id is string=>typeof id==='string'),versions:await committedVersions(tx,commands,before)};
   await tx`insert into cms_domain_operations(id,actor_id,request_hash,result) values (${input.operationId}::uuid,${p.id},${hash},${tx.json(response)})`;
   return response;
  });}catch(error){await Promise.allSettled(uploaded.map(key=>deleteObject(key)));throw error;}

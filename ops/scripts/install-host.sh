@@ -42,7 +42,7 @@ for path in /etc/duindorp /var/lib/duindorp /usr/local/libexec/duindorp; do
     (( (8#$mode & 0022) == 0 ))
   fi
 done
-for source in release.py deploy_config.py backup.py rollback.py; do
+for source in release.py deploy_config.py backup.py rollback.py runtime_state.py; do
   shared_path="/usr/local/libexec/duindorp/$source"
   if [[ -e $shared_path || -L $shared_path ]]; then
     [[ -f $shared_path && ! -L $shared_path && $(stat -c %u "$shared_path") == 0 ]]
@@ -54,7 +54,7 @@ for source in release.py deploy_config.py backup.py rollback.py; do
     }
   fi
 done
-for source in deploy.py release.py deploy_config.py backup.py rollback.py backup.sh ../compose.yml; do test -f "$script_dir/$source"; done
+for source in deploy.py release.py deploy_config.py backup.py rollback.py runtime_state.py backup.sh ../compose.yml; do test -f "$script_dir/$source"; done
 if [[ ${4:-} == '--check' ]]; then
   printf 'Preflight passed. No files or services changed. Port %s is currently free; confirm its reservation and the URL %s before installation.\n' "$web_port" "$base_url"
   exit 0
@@ -67,7 +67,7 @@ printf '%s ALL=(%s) NOPASSWD: /usr/local/libexec/duindorp/duindorp-deploy-%s ""\
 visudo -cf "$sudoers_file" >/dev/null
 install -d -o root -g root -m 0755 /usr/local/libexec/duindorp /etc/duindorp /var/lib/duindorp
 install -o root -g root -m 0755 "$script_dir/deploy.py" "$wrapper"
-for source in release.py deploy_config.py backup.py rollback.py; do
+for source in release.py deploy_config.py backup.py rollback.py runtime_state.py; do
   if [[ ! -e /usr/local/libexec/duindorp/$source ]]; then
     install -o root -g root -m 0644 "$script_dir/$source" "/usr/local/libexec/duindorp/$source"
   fi

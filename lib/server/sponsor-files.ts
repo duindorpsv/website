@@ -4,16 +4,18 @@ import {randomUUID} from 'node:crypto';
 import sharp from 'sharp';
 import {sqlClient} from '../../db';
 import {bodyBytes,CmsError} from './errors';
-import {workspaceActor,freshActor,workspaceLocks,requireWrite,type WorkspaceActor} from './sponsor-access';
+import {workspaceActor,freshActor,workspaceLocks,requireWrite,requireActiveSponsor,type WorkspaceActor} from './sponsor-access';
 import {sponsorStaff,readDomainStore,digestText} from './sponsor-store';
 import {getObject,putObject,deleteObject} from './storage';
 import {buildSponsorAgreementPdf} from '../cms/sponsor-pdf';
 import {actorPrincipal,verifyOrigin} from './permissions';
 import type {Principal} from './permissions';
+import {invoicePaymentUrl} from './invoice-mail';
 const binaryHash=(bytes:Uint8Array)=>requireHash(bytes);
 import {createHash} from 'node:crypto';
 function requireHash(bytes:Uint8Array){return createHash('sha256').update(bytes).digest('hex');}
 async function fileAccess(tx:any,p:Principal,sponsorId:string,kind:string){
+ await requireActiveSponsor(tx,sponsorId);
  if(sponsorStaff(p))return;
  if(['concept-proposal','agreement-delivery'].includes(kind))throw new CmsError('forbidden','Verzendarchieven zijn alleen beschikbaar voor sponsorbeheer.',403);
  const [link]=await tx`select roles from cms_sponsor_memberships where sponsor_id=${sponsorId} and user_id=${p.id}`;
@@ -21,6 +23,7 @@ async function fileAccess(tx:any,p:Principal,sponsorId:string,kind:string){
  const okay=kind.startsWith('agreement')?roles.some(r=>r==='signer'||r==='billing'):kind==='invoice'?roles.includes('billing'):roles.includes('marketing');
  if(!okay)throw new CmsError('forbidden','Dit bestand is niet beschikbaar voor jouw account.',403);
 }
+function invoicePaymentAllowed(p:Principal){if(!sponsorStaff(p))return true;try{requireWrite(p,'sponsors','manage');return true;}catch(error){if(error instanceof CmsError&&error.status===403)return false;throw error;}}
 export async function sponsorUpload(request:Request,sponsorId:string){
  verifyOrigin(request);const actor=await workspaceActor(request.headers),p=actor.p;
  const sql=sqlClient();await fileAccess(sql,p,sponsorId,'material');if(sponsorStaff(p))requireWrite(p,'sponsors','create');
@@ -43,7 +46,7 @@ async function authorizedFile(actor:WorkspaceActor,id:string,inline=false){retur
   // The approved company identity is visible to each current contact inside
   // the portal, independently of public publication dates. This exception
   // never grants downloads or access to another unreviewed/private image.
-  const [approved]=await tx`select 1 from cms_sponsor_companies c join cms_sponsor_memberships m on m.sponsor_id=c.id where c.id=${file.sponsor_id} and m.user_id=${p.id} and m.roles && array['signer','billing','marketing']::text[] and c.data#>>'{publicProfile,logoUrl}'=${'/api/sponsorship/logos/'+id}`;
+  const [approved]=await tx`select 1 from cms_sponsor_companies c join cms_sponsor_memberships m on m.sponsor_id=c.id where c.id=${file.sponsor_id} and coalesce(c.data->>'deletedAt','')='' and m.user_id=${p.id} and m.roles && array['signer','billing','marketing']::text[] and c.data#>>'{publicProfile,logoUrl}'=${'/api/sponsorship/logos/'+id}`;
   if(approved)return file;
  }
  await fileAccess(tx,p,file.sponsor_id,file.kind);return file;
@@ -76,7 +79,8 @@ export async function archiveSponsorAgreement(id:string,actorId:string){
  // This internal worker job was queued by the second verified signature. The
  // worker renders the sealed record, without granting any human extra access.
  const system:Principal={id:actorId,name:'Documentarchief',email:'',roleId:'archive-worker',teamScoped:false,teams:[],departments:[],grants:[{module:'sponsors',action:'*'}],mfa:false};
- const store=await readDomainStore(sql,system);const agreement=store.state.sponsorship!.agreements.find(a=>a.id===id);
+ const [source]=await sql`select sponsor_id from cms_sponsor_records where id=${id} and kind='agreements'`;
+ const store=await readDomainStore(sql,system,{archivedSponsorId:source?.sponsor_id});const agreement=store.state.sponsorship!.agreements.find(a=>a.id===id);
  if(!agreement||agreement.status!=='signed'||agreement.signatures.length!==2||agreement.signatures.some(s=>s.verification!=='email-otp'||s.demo))throw new CmsError('pdf-not-signed','De overeenkomst heeft nog geen twee geldige ondertekeningen.',409);
  const roleId='archive-renderer';store.state.roles.push({id:roleId,name:'Interne documentverwerking',permissions:['sponsors'],teamScoped:false,description:''});store.state.members=store.state.members.filter(m=>m.id!==actorId);store.state.members.push({id:actorId,name:'Documentarchief',email:'',roleId,teamIds:[],active:true});
  const bytes=await buildSponsorAgreementPdf(store.state,actorId,id,{assets:await pdfAssets()}),fileId=randomUUID(),key='sponsorship/'+digestText(agreement.sponsorId)+'/agreements/'+digestText(id)+'/'+fileId+'.pdf';
@@ -87,7 +91,7 @@ export async function archiveSponsorAgreement(id:string,actorId:string){
  });if(!inserted.length)await deleteObject(key);}catch(error){await deleteObject(key);throw error;}
 }
 export async function publicSponsorLogo(id:string){
- const [file]=await sqlClient()`select f.* from cms_sponsor_files f join cms_sponsor_companies c on c.id=f.sponsor_id where f.id=${id} and f.mime='image/webp' and f.kind in ('material','logo') and c.data->>'publicEnabled'='true' and c.data#>>'{publicProfile,logoUrl}'=${'/api/sponsorship/logos/'+id} and (coalesce(c.data->>'publicFrom','')='' or (c.data->>'publicFrom')::date<=current_date) and (coalesce(c.data->>'publicUntil','')='' or (c.data->>'publicUntil')::date>=current_date)`;
+ const [file]=await sqlClient()`select f.* from cms_sponsor_files f join cms_sponsor_companies c on c.id=f.sponsor_id where f.id=${id} and f.mime='image/webp' and f.kind in ('material','logo') and coalesce(c.data->>'deletedAt','')='' and c.data->>'publicEnabled'='true' and c.data#>>'{publicProfile,logoUrl}'=${'/api/sponsorship/logos/'+id} and (coalesce(c.data->>'publicFrom','')='' or (c.data->>'publicFrom')::date<=current_date) and (coalesce(c.data->>'publicUntil','')='' or (c.data->>'publicUntil')::date>=current_date)`;
  if(!file)throw new CmsError('missing','Logo niet beschikbaar.',404);const bytes=await getObject(file.storage_key);if(binaryHash(bytes)!==file.file_hash)throw new CmsError('file-integrity','Logo niet beschikbaar.',409);
  return new Response(bytes as BodyInit,{headers:{'Content-Type':'image/webp','Cache-Control':'public, max-age=300','X-Content-Type-Options':'nosniff'}});
 }
@@ -98,7 +102,8 @@ export async function sponsorInvoiceDownload(request:Request,id:string){
  if(!record)throw new CmsError('missing','Factuur niet gevonden.',404);await fileAccess(sqlClient(),actor.p,record.sponsor_id,'invoice');
  const store=await agreementContext(actor.p,record.data.agreementId),invoice=store.state.sponsorship!.invoices.find(i=>i.id===id),agreement=store.state.sponsorship!.agreements.find(a=>a.id===record.data.agreementId);
  if(!invoice||!agreement)throw new CmsError('missing','Factuur niet beschikbaar.',404);
- const {buildSponsorInvoicePdf}=await import('../cms/sponsor-pdf'),bytes=await buildSponsorInvoicePdf(invoice,agreement,{assets:await pdfAssets()});
- const current=await workspaceActor(request.headers);if(current.p.id!==actor.p.id)throw new CmsError('forbidden','Je toegang is gewijzigd.',403);await fileAccess(sqlClient(),current.p,record.sponsor_id,'invoice');
+ const paymentUrl=invoicePaymentAllowed(actor.p)?await invoicePaymentUrl(sqlClient(),{sourceKind:'sponsors',sourceId:id},invoice):undefined;
+ const {buildSponsorInvoicePdf}=await import('../cms/sponsor-pdf'),bytes=await buildSponsorInvoicePdf(invoice,agreement,{assets:await pdfAssets(),paymentUrl,paymentBaseUrl:process.env.APP_BASE_URL});
+ const current=await workspaceActor(request.headers);if(current.p.id!==actor.p.id)throw new CmsError('forbidden','Je toegang is gewijzigd.',403);await fileAccess(sqlClient(),current.p,record.sponsor_id,'invoice');if(paymentUrl&&!invoicePaymentAllowed(current.p))throw new CmsError('forbidden','Je betaalrechten zijn gewijzigd. Open de factuur opnieuw.',403);
  return new Response(bytes as BodyInit,{headers:{'Content-Type':'application/pdf','Content-Disposition':'attachment; filename="Duindorp-SV-Factuur.pdf"','Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'}});
 }

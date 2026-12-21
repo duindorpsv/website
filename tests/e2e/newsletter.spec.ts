@@ -39,11 +39,23 @@ test('newsletter composer uses TipTap, preserves server drafts and immutable sch
  await sql`update cms_jobs set run_at='1800-01-01T00:00:00Z' where kind='newsletter-delivery' and payload->>'deliveryId'=${delivery.id} and status='pending'`;await runOnce();
  await expect.poll(async()=>(await sql`select status from cms_newsletter_deliveries where id=${delivery.id}`)[0].status).toBe('accepted');
  const [sent]=await sql`select provider_id from cms_newsletter_deliveries where id=${delivery.id}`;expect(sent.provider_id).toBeTruthy();
- const reopened=await context.newPage();await reopened.goto('/beheer#nieuwsbrieven');await reopened.getByRole('button',{name:new RegExp(name)}).first().click();await expect(reopened.locator('.nl-log-list').filter({hasText:'Aangeboden aan Resend'})).toBeVisible();await expect(reopened.getByLabel('Onderwerpregel',{exact:true})).toBeDisabled();await reopened.close();
+ const reopened=await context.newPage();await reopened.goto('/beheer#nieuwsbrieven');await reopened.getByRole('button',{name:new RegExp(name)}).first().click();await expect(reopened.locator('.nl-log-list').filter({hasText:'E-mail verzonden'})).toBeVisible();await expect(reopened.getByLabel('Onderwerpregel',{exact:true})).toBeDisabled();await reopened.close();
 });
 
 test('newsletter public access does not change status on GET and rejects anonymous CMS access',async({page})=>{
  const r=await page.request.get('/api/cms/newsletters');expect(r.status()).toBe(401);
  await page.goto('/clubmuur/media/nieuwsbrief');const form=page.getByRole('form',{name:'Nieuwsbrief aanvragen',exact:true});await expect(form).toBeVisible();await page.getByRole('button',{name:'Afmelden',exact:true}).first().click();await expect(page.getByRole('form',{name:'Nieuwsbrief afmelden',exact:true}).getByRole('checkbox')).toHaveCount(0);
  const get=await page.request.get('/api/newsletter/one-click?token='+'0'.repeat(64));expect(get.status()).toBe(405);
+});
+
+test('newsletter editors see neutral mail statuses without technical provider controls',async({page})=>{
+ assertLocalSupabaseTests();const owner=JSON.parse(readFileSync('.runtime/e2e-account.json','utf8'));
+ await page.route('**/api/cms/newsletters',async route=>{
+  expect(route.request().method()).toBe('GET');const response=await route.fetch(),value=await response.json();
+  await route.fulfill({response,json:{...value,permissions:{...value.permissions,manage:true,providerAdmin:false},provider:{...value.provider,name:'E-mail'}}});
+ });
+ await loginWithEmailCode(page,owner.email);await page.goto('/beheer#nieuwsbrieven');
+ await page.getByRole('tab',{name:'Instellingen',exact:true}).click();
+ const panel=page.locator('.nl-settings-panel');await expect(panel).toBeVisible();await expect(panel.getByLabel('Naam afzender',{exact:true})).toBeEnabled();await expect(panel).toContainText('Een beheerder kan de technische e-mailkoppeling instellen');
+ await expect(panel).not.toContainText(/resend/i);await expect(panel.locator('code,input[type=password]')).toHaveCount(0);await expect(panel.getByRole('button',{name:/koppelen/i})).toHaveCount(0);
 });

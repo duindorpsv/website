@@ -87,6 +87,16 @@ Publieke profielen verschijnen alleen na goedkeuring en binnen hun publicatieper
 
 Herinneringen draaien elke vijf minuten in de bestaande worker, ook zonder ingelogde browser. Vernieuwing gebruikt onder andere 90/60/30 dagen; factuur- en taakvensters volgen de sponsorinstellingen. Verzendregistraties en unieke jobnummers voorkomen dubbele herinneringen binnen hetzelfde venster. Actuele rechten worden vóór verzending opnieuw gecontroleerd.
 
+## Persoonlijke wekelijkse sponsoracties
+
+De bestaande worker scant iedere minuut voor één weekoverzicht per gekoppelde taakverantwoordelijke, op maandag om 12:00 in `Europe/Amsterdam` (inclusief zomer-/wintertijd). Alleen open of lopende uitvoeringstaken bij een ondertekende overeenkomst komen mee. Niet toegewezen taken gaan niet naar de hele commissie; zonder acties wordt niets verstuurd. De ontvanger moet een actief, niet geblokkeerd account met globale sponsorlees- of beheerrechten en een geldig e-mailadres hebben.
+
+Sponsoring → Instellingen → Wekelijkse actieherinnering bevat onderwerp, inleiding en afsluiting plus een voorbeeld. De opsomming met sponsor, afspraak en eventuele actiedatum en de link naar de backoffice blijven automatisch onderdeel van de mail. `{{naam}}`, `{{aantal}}` en `{{week}}` zijn beschikbaar als invulvelden. Het persoonlijke overzicht staat op Sponsoring → Overzicht en toont alleen de eigen, nog actuele taken van deze week. Het wordt niet als gedeelde activiteit in een sponsordossier opgeslagen.
+
+Migratie `0032_sponsor_weekly_action_reminders.sql` legt de activatie van het rooster vast: installatie midden in de week veroorzaakt geen oude maandagmail. Vanaf de volgende maandag kan de worker een gemiste scan binnen dezelfde week inhalen. De volledige weekscan wordt ook bij nul acties vastgelegd; later toegevoegde acties wachten op het volgende weekoverzicht. Er is een blijvende unieke sleutel per gebruiker en week; herstarts en meerdere workers maken geen extra weekmail. De eerste verzendpoging legt ontvanger, acties en berichtbytes vast. Herhaalpogingen gebruiken maximaal 23 uur dezelfde berichtbytes en idempotentiesleutel; gewijzigde rechten, ontvanger of vastgelegde acties annuleren de poging. De private tabellen voor rooster, weekscans en verzending vallen onder RLS, backendprovisioning en de gecontroleerde databasebackup.
+
+Automatische losse uitvoeringstaakmails zijn hiermee vervangen door het weekoverzicht. Een bewust handmatig verstuurde herinnering en bestaande onderteken-, factuur- en verlengingsherinneringen behouden hun eigen werking. Al eerder klaargezette losse taakmails worden nog afgehandeld.
+
 ## GitHub-instellingen en productie-uitrol
 
 **Geen nieuwe verplichte secrets of variabelen.** Behoud de bestaande namen uit [GitHub Environments](github-environments.md): Supabase Database/Auth, `SUPABASE_SECRET_KEY`, `RESEND_API_KEY`, `MAIL_FROM`, `APP_BASE_URL`, private Hetzner S3 en bestaande backupinstellingen. Er is geen SMTP, tweede gebruikersdatabase of externe contactenlijst nodig. De voor v64 gevraagde staging-oplevering vereist wel de bestaande stagingomgeving op de huidige runtime aan te sluiten; de ontbrekende instellingen en uitrolroute staan in [het overdrachtsrapport](sponsoring-v64.md).

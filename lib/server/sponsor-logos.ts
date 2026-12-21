@@ -15,7 +15,8 @@ const privateHeaders={'Cache-Control':'private, no-store','X-Content-Type-Option
 async function logoAccess(tx:any,p:Principal,sponsorId:string){
  if(!logoId.test(sponsorId))throw new CmsError('validation','Deze relatie-identificatie is ongeldig.',422);
  if(sponsorStaff(p)){
-  const [company]=await tx`select id from cms_sponsor_companies where id=${sponsorId}`;
+  const [company]=await tx`select id,data->>'deletedAt' as deleted_at from cms_sponsor_companies where id=${sponsorId}`;
+  if(company?.deleted_at)throw new CmsError('sponsor-deleted','Deze relatie is verwijderd. Maak een nieuwe relatie aan.',409);
   requireWrite(p,'sponsors',company?'update':'create');return;
  }
  const [link]=await tx`select roles from cms_sponsor_memberships where sponsor_id=${sponsorId} and user_id=${p.id}`;
@@ -108,14 +109,19 @@ export async function claimSponsorLogoUploads(tx:any,actor:WorkspaceActor,ids:Se
 }
 
 /** Worker cleanup also covers interrupted requests between object and row writes. */
-export async function cleanSponsorLogoUploads(){
+export async function cleanSponsorLogoUploads(onProgress:()=>void=()=>{}){
  const sql=sqlClient();await sql.begin(async tx=>{
   await workspaceLocks(tx);
+  onProgress();
   const expired=await tx`select id,storage_key from cms_sponsor_logo_uploads where expires_at<=clock_timestamp() order by expires_at for update skip locked limit 100`;
-  for(const upload of expired){await deleteObject(upload.storage_key);await tx`delete from cms_sponsor_logo_uploads where id=${upload.id}`;}
+  onProgress();
+  for(const upload of expired){await deleteObject(upload.storage_key);onProgress();await tx`delete from cms_sponsor_logo_uploads where id=${upload.id}`;onProgress();}
  });
- for(const object of await listObjects('sponsorship/logos/'))if(Date.now()-object.at.getTime()>48*3600000){
+ onProgress();
+ const scanned=await listObjects('sponsorship/logos/');onProgress();for(const object of scanned)if(Date.now()-object.at.getTime()>48*3600000){
   const [registered]=await sql`select storage_key from cms_sponsor_files where storage_key=${object.key} union all select storage_key from cms_sponsor_logo_uploads where storage_key=${object.key} limit 1`;
+  onProgress();
   if(!registered)await deleteObject(object.key);
+  onProgress();
  }
 }
